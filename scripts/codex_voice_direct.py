@@ -313,6 +313,7 @@ class VoiceAdapter:
         self.bindings: dict[str, Binding] = {}
         self.creating = 0
         self.sockets: set[Socket] = set()
+        self.connecting: set[asyncio.Task[object]] = set()
 
     def prune(self) -> None:
         now = time.monotonic()
@@ -372,16 +373,16 @@ class VoiceAdapter:
         call_id = normalize_call_id(request.match_info["call_id"])
         if "call_id" in request.query:
             raise VoiceError(400, "voice_invalid_call_id", "The voice sideband must not repeat call_id in its query.")
-        self.prune()
-        binding = self.bindings.get(hashlib.sha256(call_id.encode()).hexdigest())
-        if (
-            binding is None
-            or binding.expires <= time.monotonic()
-            or binding.key_digest != key_digest
-            or binding.account_id != credentials.account_id
-        ):
-            raise VoiceError(404, "voice_call_not_bound", "Start a new voice call through this adapter.")
-        if binding.active:
+        digest = hashlib.sha256(call_id.encode()).hexdigest()
+        binding = self.bindings.get(digest)
+        if binding is not None:
+            if binding.expires <= time.monotonic():
+                if not binding.active:
+                    self.bindings.pop(digest)
+                raise VoiceError(404, "voice_call_not_bound", "Start a new voice call.")
+            if binding.key_digest != key_digest or binding.account_id != credentials.account_id:
+                raise VoiceError(404, "voice_call_not_bound", "Start a new voice call.")
+        if binding is not None and binding.active:
             raise VoiceError(409, "voice_call_attached", "This voice call already has a control connection.")
         downstream = web.WebSocketResponse(
             autoclose=False, compress=False, timeout=CLOSE_TIMEOUT, max_msg_size=MAX_MESSAGE
@@ -399,19 +400,36 @@ class VoiceAdapter:
             + ("?" + request.rel_url.raw_query_string if request.query_string else ""),
             encoded=True,
         )
+        provisional = binding is None
+        if binding is None:
+            self.prune()
+            if len(self.bindings) + self.creating >= MAX_CALLS:
+                raise VoiceError(
+                    503, "voice_capacity", "Too many local voice calls; retry after existing calls expire."
+                )
+            # Native desktop clients can create the call outside this adapter.
+            # Reserve before awaiting; OpenAI must accept our pinned identity.
+            binding = Binding(key_digest, credentials.account_id, time.monotonic() + CALL_TTL)
+            self.bindings[digest] = binding
         binding.active = True
         upstream = None
         try:
-            upstream = await self.session.ws_connect(
-                url,
-                headers=upstream_headers(request, credentials),
-                protocols=protocols,
-                autoclose=False,
-                compress=0,
-                max_msg_size=MAX_MESSAGE,
-                # aiohttp uses attrs-generated parameters that ty cannot yet resolve.
-                timeout=aiohttp.ClientWSTimeout(ws_close=CLOSE_TIMEOUT, ws_receive=None),  # ty: ignore[unknown-argument]
-            )
+            handler = asyncio.current_task()
+            assert handler is not None
+            self.connecting.add(handler)
+            try:
+                upstream = await self.session.ws_connect(
+                    url,
+                    headers=upstream_headers(request, credentials),
+                    protocols=protocols,
+                    autoclose=False,
+                    compress=0,
+                    max_msg_size=MAX_MESSAGE,
+                    # aiohttp uses attrs-generated parameters that ty cannot yet resolve.
+                    timeout=aiohttp.ClientWSTimeout(ws_close=CLOSE_TIMEOUT, ws_receive=None),  # ty: ignore[unknown-argument]
+                )
+            finally:
+                self.connecting.discard(handler)
             # aiohttp silently ignores an unoffered selection; reject the raw header too.
             selections = upstream._response.headers.getall("Sec-WebSocket-Protocol", [])
             if len(selections) > 1 or (selections and selections[0] not in protocols):
@@ -425,6 +443,7 @@ class VoiceAdapter:
             )
             self.sockets.update((downstream, upstream))
             await downstream.prepare(request)
+            provisional = False
             LOG.info("voice_sideband_attached")
             await relay(downstream, upstream)
             return downstream
@@ -434,12 +453,16 @@ class VoiceAdapter:
                 status, "voice_sideband_upstream_denied", "OpenAI did not accept the voice sideband."
             ) from None
         finally:
-            binding.active = False
-            self.sockets.discard(downstream)
-            if upstream is not None:
-                self.sockets.discard(upstream)
-                if not upstream.closed:
+            try:
+                if upstream is not None and not upstream.closed:
                     await close_sockets((upstream,), RelayEnd("adapter", "attach_cleanup"))
+            finally:
+                binding.active = False
+                if provisional:
+                    self.bindings.pop(digest, None)
+                self.sockets.discard(downstream)
+                if upstream is not None:
+                    self.sockets.discard(upstream)
 
 
 @web.middleware
@@ -488,7 +511,12 @@ def create_app(settings: Settings) -> web.Application:
             yield
 
     async def shutdown(app: web.Application) -> None:
-        await close_sockets(tuple(app[ADAPTER_KEY].sockets), RelayEnd("adapter", "shutdown", 1001))
+        adapter = app[ADAPTER_KEY]
+        connecting = tuple(adapter.connecting)
+        for task in connecting:
+            task.cancel()
+        await asyncio.gather(*connecting, return_exceptions=True)
+        await close_sockets(tuple(adapter.sockets), RelayEnd("adapter", "shutdown", 1001))
 
     async def health(request: web.Request) -> web.Response:
         return await request.app[ADAPTER_KEY].health(request)

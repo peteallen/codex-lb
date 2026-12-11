@@ -76,9 +76,18 @@ class FakeOpenAI:
     close_code: int | None = None
     close_reason: str | None = None
     handshake_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    create_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    create_release: asyncio.Event = field(default_factory=asyncio.Event)
+    create_closed: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def create(self, request: web.Request) -> web.Response:
         self.received.append(Captured(request.raw_path, CIMultiDict(request.headers), await request.read()))
+        if self.mode == "pending_create":
+            self.create_entered.set()
+            try:
+                await self.create_release.wait()
+            finally:
+                self.create_closed.set()
         return web.Response(
             status=self.status,
             body=self.response_body,
@@ -136,6 +145,7 @@ class Harness:
     token: str
     fake: FakeOpenAI
     client: TestClient
+    server: TestServer
 
     async def create(self) -> None:
         response = await self.client.post(voice.CALL_PATH, headers=HEADERS, data=b"sdp-offer-marker")
@@ -164,10 +174,11 @@ async def harness(tmp_path: Path) -> AsyncIterator[Harness]:
             call_url=str(upstream.make_url(voice.CALL_PATH)),
             sideband_base=str(upstream.make_url("/v1/live")).replace("http:", "ws:", 1),
         )
-        async with TestClient(
-            TestServer(voice.create_app(settings), handler_cancellation=True, auto_decompress=False)
-        ) as client:
-            yield Harness(tmp_path, token, fake, client)
+        server = TestServer(voice.create_app(settings), handler_cancellation=True, auto_decompress=False)
+        async with TestClient(server) as client:
+            assert server.runner is not None
+            server.runner._shutdown_timeout = voice.CLOSE_TIMEOUT
+            yield Harness(tmp_path, token, fake, client, server)
 
 
 async def test_create_preserves_body_headers_and_primary_identity(
@@ -379,6 +390,212 @@ async def test_supported_location_identifiers_attach(harness: Harness, call_id: 
         assert (await socket.receive(timeout=2)).data == "ok"
 
 
+async def test_client_owned_sideband_adopts_after_upstream_handshake(harness: Harness) -> None:
+    """A call created by the native client can attach without a local POST first."""
+
+    async with harness.client.ws_connect(SIDEBAND, headers=HEADERS) as socket:
+        await asyncio.wait_for(harness.fake.attached.wait(), timeout=2)
+        await socket.send_str("client-owned")
+        assert (await socket.receive(timeout=2)).data == "client-owned"
+
+    assert len(harness.fake.received) == 1
+    sent = harness.fake.received[0]
+    assert sent.path == f"/v1/live/{CALL_ID}"
+    assert sent.headers["Authorization"] == f"Bearer {harness.token}"
+    assert sent.headers["ChatGPT-Account-ID"] == ACCOUNT
+    assert len(harness.adapter.bindings) == 1
+    assert not any(binding.active for binding in harness.adapter.bindings.values())
+
+
+@pytest.mark.parametrize("status", [302, 401, 403, 404, 429, 500])
+async def test_client_owned_sideband_denial_removes_provisional_binding(harness: Harness, status: int) -> None:
+    harness.fake.sideband_status = status
+    with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+        await harness.client.ws_connect(SIDEBAND, headers=HEADERS)
+
+    assert error.value.status == (502 if status == 302 else status)
+    assert len(harness.fake.received) == 1
+    assert not harness.adapter.bindings
+
+
+async def test_client_owned_sideband_invalid_upstream_protocol_removes_provisional_binding(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class InvalidProtocolUpstream:
+        def __init__(self) -> None:
+            self._response = type(
+                "Response",
+                (),
+                {"headers": CIMultiDict({"Sec-WebSocket-Protocol": "voice-unoffered"})},
+            )()
+            self.protocol = None
+            self.closed = False
+
+        async def close(self, *_args, **_kwargs) -> None:
+            self.closed = True
+
+    upstream = InvalidProtocolUpstream()
+
+    async def fake_ws_connect(*_args, **_kwargs):
+        return upstream
+
+    monkeypatch.setattr(harness.adapter.session, "ws_connect", fake_ws_connect)
+
+    with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+        await harness.client.ws_connect(SIDEBAND, headers=HEADERS, protocols=["voice-offered"])
+
+    assert error.value.status == 502
+    assert upstream.closed
+    assert not harness.fake.received
+    assert not harness.adapter.bindings
+    assert not harness.adapter.sockets
+
+
+async def test_client_owned_sideband_cancelled_handshake_removes_provisional_binding(harness: Harness) -> None:
+    harness.fake.mode = "pending_handshake"
+    connecting = asyncio.create_task(harness.client.ws_connect(SIDEBAND, headers=HEADERS))
+    await asyncio.wait_for(harness.fake.handshake_entered.wait(), timeout=2)
+    assert any(binding.active for binding in harness.adapter.bindings.values())
+
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+
+    await asyncio.wait_for(harness.fake.closed.wait(), timeout=2)
+    assert not harness.adapter.bindings
+    assert not harness.adapter.sockets
+
+
+async def test_client_owned_sideband_timeout_removes_provisional_binding(harness: Harness) -> None:
+    harness.fake.mode = "pending_handshake"
+    harness.adapter.session._timeout = aiohttp.ClientTimeout(total=0.05)
+
+    with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+        await harness.client.ws_connect(SIDEBAND, headers=HEADERS)
+
+    assert error.value.status == 504
+    await asyncio.wait_for(harness.fake.closed.wait(), timeout=2)
+    assert len(harness.fake.received) == 1
+    assert not harness.adapter.bindings
+    assert not harness.adapter.sockets
+
+
+async def test_client_owned_first_attachment_reserves_call_against_concurrent_attach(harness: Harness) -> None:
+    harness.fake.mode = "pending_handshake"
+    first = asyncio.create_task(harness.client.ws_connect(SIDEBAND, headers=HEADERS))
+    await asyncio.wait_for(harness.fake.handshake_entered.wait(), timeout=2)
+
+    with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+        await harness.client.ws_connect(SIDEBAND, headers=HEADERS)
+
+    assert error.value.status == 409
+    assert len(harness.fake.received) == 1
+    assert len(harness.adapter.bindings) == 1
+
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(harness.fake.closed.wait(), timeout=2)
+    assert not harness.adapter.bindings
+
+
+async def test_client_owned_sideband_downstream_prepare_failure_removes_provisional_binding(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_prepare = web.WebSocketResponse.prepare
+
+    async def fail_downstream_prepare(self, request):
+        if request.path == SIDEBAND:
+            raise RuntimeError("downstream prepare failed")
+        return await original_prepare(self, request)
+
+    monkeypatch.setattr(web.WebSocketResponse, "prepare", fail_downstream_prepare)
+
+    with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+        await harness.client.ws_connect(SIDEBAND, headers=HEADERS)
+
+    assert error.value.status == 500
+    await asyncio.wait_for(harness.fake.closed.wait(), timeout=2)
+    assert len(harness.fake.received) == 1
+    assert not harness.adapter.bindings
+    assert not harness.adapter.sockets
+
+
+async def test_client_owned_sideband_requires_upgrade_before_reserving_or_connecting(
+    harness: Harness,
+) -> None:
+    response = await harness.client.get(SIDEBAND, headers=HEADERS)
+
+    assert response.status == 400
+    assert (await response.json())["error"]["code"] == "voice_upgrade_required"
+    assert not harness.fake.received
+    assert not harness.adapter.bindings
+
+
+async def test_shared_capacity_counts_in_flight_call_creation_for_client_owned_attach(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(voice, "MAX_CALLS", 1)
+    harness.fake.mode = "pending_create"
+    creating = asyncio.create_task(harness.client.post(voice.CALL_PATH, headers=HEADERS, data=b"sdp-offer-marker"))
+    await asyncio.wait_for(harness.fake.create_entered.wait(), timeout=2)
+
+    with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+        await harness.client.ws_connect(SIDEBAND, headers=HEADERS)
+
+    assert error.value.status == 503
+    assert len(harness.fake.received) == 1
+    assert not harness.adapter.bindings
+
+    harness.fake.create_release.set()
+    response = await creating
+    assert response.status == 201
+    await response.read()
+    await asyncio.wait_for(harness.fake.create_closed.wait(), timeout=2)
+
+
+async def test_pending_client_owned_attachment_counts_capacity_for_different_attach_and_create(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(voice, "MAX_CALLS", 1)
+    harness.fake.mode = "pending_handshake"
+    first = asyncio.create_task(harness.client.ws_connect(SIDEBAND, headers=HEADERS))
+    await asyncio.wait_for(harness.fake.handshake_entered.wait(), timeout=2)
+    assert any(binding.active for binding in harness.adapter.bindings.values())
+
+    other_path = f"{voice.BASE_PATH}/rtc_other_call_marker"
+    with pytest.raises(aiohttp.WSServerHandshakeError) as attach_error:
+        await harness.client.ws_connect(other_path, headers=HEADERS)
+    assert attach_error.value.status == 503
+
+    create_response = await harness.client.post(voice.CALL_PATH, headers=HEADERS, data=b"sdp-offer-marker")
+    assert create_response.status == 503
+    assert len(harness.fake.received) == 1
+
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(harness.fake.closed.wait(), timeout=2)
+    assert not harness.adapter.bindings
+
+
+async def test_shutdown_cleans_pending_client_owned_attachment(harness: Harness) -> None:
+    harness.fake.mode = "pending_handshake"
+    connecting = asyncio.create_task(harness.client.ws_connect(SIDEBAND, headers=HEADERS))
+    await asyncio.wait_for(harness.fake.handshake_entered.wait(), timeout=2)
+    assert any(binding.active for binding in harness.adapter.bindings.values())
+
+    await asyncio.wait_for(harness.server.close(), timeout=5)
+    try:
+        await asyncio.wait_for(connecting, timeout=2)
+    except (asyncio.CancelledError, aiohttp.ClientError, ConnectionError, RuntimeError):
+        pass
+    await asyncio.wait_for(harness.fake.closed.wait(), timeout=2)
+    assert not harness.adapter.bindings
+    assert not harness.adapter.sockets
+    assert not [task for task in asyncio.all_tasks() if task.get_name().startswith("voice-") and not task.done()]
+
+
 @pytest.mark.parametrize("status", [302, 401, 403, 429, 500])
 async def test_http_denial_and_redirect_are_not_replayed(harness: Harness, status: int) -> None:
     harness.fake.status = status
@@ -401,20 +618,21 @@ async def test_sideband_denial_and_redirect_do_not_replay(harness: Harness, stat
     assert not any(binding.active for binding in harness.adapter.bindings.values())
 
 
-@pytest.mark.parametrize("mode", ["unknown", "expired", "key-rotated", "duplicate-query", "active"])
+@pytest.mark.parametrize("mode", ["expired", "key-rotated", "account-rotated", "duplicate-query", "active"])
 async def test_unbound_or_conflicting_attachments_fail(harness: Harness, mode: str) -> None:
     await harness.create()
     path = SIDEBAND
     headers = HEADERS
     existing = None
-    if mode == "unknown":
-        path += "_unknown"
-    elif mode == "expired":
+    if mode == "expired":
         for binding in harness.adapter.bindings.values():
             binding.expires = 0
     elif mode == "key-rotated":
         write_config(harness.root, "new-key")
         headers = {"Authorization": "Bearer new-key"}
+    elif mode == "account-rotated":
+        for binding in harness.adapter.bindings.values():
+            binding.account_id = "different-account"
     elif mode == "duplicate-query":
         path += "?call_id=" + CALL_ID
     else:
