@@ -92,6 +92,19 @@ def test_get_pricing_for_model_gpt_5_6_aliases(requested_model: str, canonical_m
 @pytest.mark.parametrize(
     ("requested_model", "canonical_model"),
     [
+        ("gpt-6.3-astra", "gpt-6.3-astra"),
+        ("gpt-6.3-astra-2026-12-11", "gpt-6.3-astra"),
+        ("gpt-6.3-astra-snapshot", "gpt-6.3-astra"),
+        ("gpt-6.2-astra", "gpt-6.2-astra"),
+        ("gpt-6.2-astra-2026-11-17", "gpt-6.2-astra"),
+        ("gpt-6.2-astra-snapshot", "gpt-6.2-astra"),
+        ("gpt-6.2-sol", "gpt-6.2-sol"),
+        ("gpt-6.2-sol-2026-11-17", "gpt-6.2-sol"),
+        ("gpt-6.2-sol-snapshot", "gpt-6.2-sol"),
+        ("gpt-6.1-terra", "gpt-6.1-terra"),
+        ("gpt-6.1-terra-2026-10-26", "gpt-6.1-terra"),
+        ("gpt-6.1-terra-snapshot", "gpt-6.1-terra"),
+        ("gpt-6-astra-snapshot", "gpt-6-astra"),
         ("gpt-6.1-sol", "gpt-6.1-sol"),
         ("gpt-6.1-sol-2026-09-29", "gpt-6.1-sol"),
         ("gpt-6.1-sol-snapshot", "gpt-6.1-sol"),
@@ -144,7 +157,15 @@ def test_get_pricing_for_model_gpt_5_2_chat_latest_alias():
 
 
 @pytest.mark.parametrize(
-    "model", ["gpt-5.4-cyber", "gpt-6-astra-pro", "gpt-6-astra-future", "gpt-5.3-codex-spark-2026-09-04"]
+    "model",
+    [
+        "gpt-5.4-cyber",
+        "gpt-6-astra-pro",
+        "gpt-6-astra-future",
+        "gpt-6.3-astra-pro",
+        "gpt-6.2-luna",
+        "gpt-5.3-codex-spark-2026-09-04",
+    ],
 )
 def test_get_pricing_for_model_does_not_guess_distinct_model_prices(model: str) -> None:
     assert get_pricing_for_model(model, DEFAULT_PRICING_MODELS, DEFAULT_MODEL_ALIASES) is None
@@ -294,10 +315,10 @@ def test_calculate_cost_from_usage_published_fast_rates(model: str, expected_cos
 @pytest.mark.parametrize(
     ("model", "service_tier", "expected_cost"),
     [
-        ("gpt-5.6-sol", None, 20.44),
-        ("gpt-5.6-sol", "flex", 10.22),
-        ("gpt-5.6-sol", "priority", 40.88),
-        ("gpt-5.6-sol", "fast", 40.88),
+        ("gpt-5.6-sol", None, 30.55),
+        ("gpt-5.6-sol", "flex", 15.275),
+        ("gpt-5.6-sol", "priority", 61.1),
+        ("gpt-5.6-sol", "fast", 61.1),
         ("gpt-5.6-terra", None, 12.22),
         ("gpt-5.6-terra", "flex", 6.11),
         ("gpt-5.6-terra", "priority", 24.44),
@@ -327,10 +348,10 @@ def test_calculate_cost_from_usage_gpt_5_6_service_tiers(
 @pytest.mark.parametrize(
     ("model", "service_tier", "expected_cost"),
     [
-        ("gpt-5.6-sol", None, 5.04),
-        ("gpt-5.6-sol", "flex", 2.52),
-        ("gpt-5.6-sol", "priority", 10.08),
-        ("gpt-5.6-sol", "fast", 10.08),
+        ("gpt-5.6-sol", None, 7.05),
+        ("gpt-5.6-sol", "flex", 3.525),
+        ("gpt-5.6-sol", "priority", 14.1),
+        ("gpt-5.6-sol", "fast", 14.1),
         ("gpt-5.6-terra", None, 2.82),
         ("gpt-5.6-terra", "flex", 1.41),
         ("gpt-5.6-terra", "priority", 5.64),
@@ -360,7 +381,7 @@ def test_calculate_cost_from_usage_gpt_5_6_long_context(
 @pytest.mark.parametrize(
     ("model", "standard_input_rate", "long_context_input_rate"),
     [
-        ("gpt-5.6-sol", 4.0, 8.0),
+        ("gpt-5.6-sol", 5.0, 10.0),
         ("gpt-5.6-terra", 2.0, 4.0),
         ("gpt-5.6-luna", 0.2, 0.4),
     ],
@@ -668,12 +689,49 @@ def test_astra_ultrafast_prices_include_long_context_cache_writes() -> None:
 
 
 @pytest.mark.parametrize(
+    ("model", "tier", "short_cost", "long_cost"),
+    [
+        ("gpt-6.3-astra", None, 4.92, 10.2),
+        ("gpt-6.3-astra", "fast", 9.84, 20.4),
+        ("gpt-6.3-astra", "priority", 9.84, 20.4),
+        # GPT-6.3 Astra does not support Flex or Ultrafast; fall back to Standard.
+        ("gpt-6.3-astra", "flex", 4.92, 10.2),
+        ("gpt-6.3-astra", "ultrafast", 4.92, 10.2),
+        ("gpt-6.2-astra", None, 4.92, 10.2),
+        ("gpt-6.2-astra", "fast", 9.84, 20.4),
+        ("gpt-6.2-astra", "ultrafast", 14.76, 30.6),
+        ("gpt-6.2-astra", "flex", 4.92, 10.2),
+        ("gpt-6.2-sol", None, 1.23, 2.55),
+        ("gpt-6.2-sol", "fast", 2.46, 5.1),
+        ("gpt-6.2-sol", "ultrafast", 3.69, 7.65),
+        ("gpt-6.2-sol", "flex", 1.23, 2.55),
+        ("gpt-6.1-terra", None, 0.615, 1.275),
+        ("gpt-6.1-terra", "fast", 1.23, 2.55),
+        ("gpt-6.1-terra", "flex", 0.3075, 0.6375),
+        ("gpt-6.1-sol", "ultrafast", 7.38, 15.3),
+    ],
+)
+def test_december_2026_gpt6_family_pricing_and_tiers(
+    model: str,
+    tier: str | None,
+    short_cost: float,
+    long_cost: float,
+) -> None:
+    price = DEFAULT_PRICING_MODELS[model]
+    short = UsageTokens(200_000, 100_000, 100_000, 40_000)
+    long = UsageTokens(300_000, 100_000, 50_000, 40_000)
+
+    assert calculate_cost_from_usage(short, price, service_tier=tier) == pytest.approx(short_cost)
+    assert calculate_cost_from_usage(long, price, service_tier=tier) == pytest.approx(long_cost)
+
+
+@pytest.mark.parametrize(
     "model, expected",
     [
-        ("gpt-5.6-sol", 2.48),
+        ("gpt-5.6-sol", 3.6),
         ("gpt-5.6-terra", 1.44),
         ("gpt-5.6-luna", 0.144),
-        ("gpt-daybreak-blue-latest", 2.48),
+        ("gpt-daybreak-blue-latest", 3.6),
         ("gpt-daybreak-red-latest", 9.0),
         ("gpt-5.6-cyber", 9.0),
         ("gpt-5.5-cyber", 8.875),

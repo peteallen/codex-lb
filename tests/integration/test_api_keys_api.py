@@ -2225,6 +2225,16 @@ async def test_api_key_create_accepts_extended_enforced_reasoning(async_client):
     assert created.status_code == 200
     assert created.json()["enforcedReasoningEffort"] == "ultra"
 
+    persistent = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "persistent-enforcement",
+            "enforcedReasoningEffort": "PERSISTENT",
+        },
+    )
+    assert persistent.status_code == 200
+    assert persistent.json()["enforcedReasoningEffort"] == "persistent"
+
 
 @pytest.mark.asyncio
 async def test_api_key_update_accepts_uppercase_enforced_reasoning(async_client):

@@ -160,14 +160,14 @@ describe("ApiKeyCreateResponseSchema", () => {
 describe("ModelItemSchema", () => {
   it("accepts extended GPT-5.6 reasoning efforts", () => {
     const parsed = ModelItemSchema.parse({
-      id: "gpt-5.6-sol",
-      name: "GPT-5.6-Sol",
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3-Astra",
       sourceOnly: false,
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "low",
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+      defaultReasoningEffort: "medium",
     });
 
-    expect(parsed.supportedReasoningEfforts).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(parsed.supportedReasoningEfforts).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
   });
 });
 
@@ -208,6 +208,12 @@ describe("ApiKeyCreateRequestSchema", () => {
     });
 
     expect(parsed.enforcedReasoningEffort).toBe("ultra");
+
+    const persistent = ApiKeyCreateRequestSchema.parse({
+      name: "Persistent reasoning key",
+      enforcedReasoningEffort: "persistent",
+    });
+    expect(persistent.enforcedReasoningEffort).toBe("persistent");
   });
 
   it("rejects invalid traffic class in create payload", () => {

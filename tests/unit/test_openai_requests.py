@@ -525,7 +525,7 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
     # GPT-5.6 catalog entries advertise ``max`` and ``ultra``
     # (codex-rs/models-manager/models.json at rust-v0.144.1); the string-form
     # thinking alias must accept every catalog-advertised effort.
-    for effort in ("low", "medium", "high", "xhigh", "max", "ultra"):
+    for effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
         payload = {
             "model": "gpt-5.6-sol",
             "instructions": "hi",
@@ -2876,14 +2876,22 @@ def test_extract_input_file_ids_finds_actual_input_references_but_not_tool_metad
         },
         {"type": "input_file", "file_id": "file_b"},
         {"type": "input_image", "file_id": "file_c"},
+        {"type": "input_audio", "file_id": "file_audio"},
+        {"type": "input_video_reference", "execution": "server", "file_id": "file_video"},
         # Duplicates and missing/blank ids are filtered out.
         {"type": "input_file", "file_id": "file_a"},
         {"type": "input_file", "file_id": ""},
+        {"type": "input_audio", "file_id": ""},
+        {"type": "input_video_reference"},
         {"type": "input_file"},
         {
             "type": "custom_tool_call_output",
             "call_id": "call-file",
-            "output": [{"type": "input_file", "file_id": "file_tool_output"}],
+            "output": [
+                {"type": "input_file", "file_id": "file_tool_output"},
+                {"type": "input_audio", "file_id": "file_tool_audio"},
+                {"type": "input_video_reference", "file_id": "file_tool_video"},
+            ],
         },
         {
             "type": "custom_tool_call",
@@ -2904,7 +2912,16 @@ def test_extract_input_file_ids_finds_actual_input_references_but_not_tool_metad
             ],
         },
     ]
-    assert extract_input_file_ids(input_value) == {"file_a", "file_b", "file_c", "file_tool_output"}
+    assert extract_input_file_ids(input_value) == {
+        "file_a",
+        "file_b",
+        "file_c",
+        "file_audio",
+        "file_video",
+        "file_tool_output",
+        "file_tool_audio",
+        "file_tool_video",
+    }
 
 
 def test_input_image_file_reference_returns_file_id_from_input_image_file_id():

@@ -222,8 +222,8 @@ The configured fallback Codex client version (used when the live Codex release l
 
 When serving `GET /api/models`, the system MUST expose the supported reasoning
 efforts advertised by each public model catalog entry. The response MUST include
-new upstream-supported efforts such as `max` and `ultra` instead of filtering
-them out.
+new upstream-supported efforts such as `max`, `ultra`, and `persistent` instead
+of filtering them out.
 
 #### Scenario: Dashboard model list exposes GPT-5.6 reasoning efforts
 

@@ -123,8 +123,11 @@ def _has_input_file_id(input_items: list[JsonValue]) -> bool:
     return False
 
 
+_FILE_ID_INPUT_TYPES = frozenset({"input_file", "input_audio", "input_video_reference"})
+
+
 def _is_input_file_with_id(item: Mapping[str, JsonValue]) -> bool:
-    if item.get("type") != "input_file":
+    if item.get("type") not in _FILE_ID_INPUT_TYPES:
         return False
     file_id = item.get("file_id")
     return isinstance(file_id, str) and bool(file_id)
@@ -151,14 +154,15 @@ def _input_image_file_reference(item: Mapping[str, JsonValue]) -> str | None:
 
 
 def extract_input_file_ids(input_value: JsonValue) -> set[str]:
-    """Return all ``file_id`` strings referenced by ``input_file`` / ``input_image`` items.
+    """Return all ``file_id`` strings referenced by file/media input items.
 
     Walks top-level input items, role-message ``content`` parts, and retained
-    tool-output content, matching the actual reference shapes accepted by
-    ``ResponsesRequest.input`` / ``ResponsesCompactRequest.input``. Tool
-    metadata and arbitrary nested objects are deliberately not references.
-    Returns an empty set when the input is a plain string or has no
-    ``input_file`` parts. Used by the
+    tool-output content for ``input_file``, ``input_audio``,
+    ``input_video_reference``, and ``input_image`` references, matching the
+    shapes accepted by ``ResponsesRequest.input`` /
+    ``ResponsesCompactRequest.input``. Tool metadata and arbitrary nested
+    objects are deliberately not references. Returns an empty set when the
+    input is a plain string or has no file references. Used by the
     ``/responses`` flow to look up account pins recorded by
     ``POST /backend-api/files`` so the response request lands on the
     upstream account that registered the file (the upstream contract is
@@ -1586,7 +1590,7 @@ def _normalize_thinking_alias(
         return {"effort": "medium"} if thinking else None
     if isinstance(thinking, str):
         normalized = thinking.strip().lower()
-        if normalized in {"low", "medium", "high", "xhigh", "max", "ultra"}:
+        if normalized in {"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
             return {"effort": normalized}
         if normalized in {"enabled", "true", "on"}:
             return {"effort": "medium"}

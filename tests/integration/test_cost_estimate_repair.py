@@ -231,3 +231,47 @@ async def test_repair_new_gpt6_models_preview_and_apply(db_setup):
         assert (await session.scalars(select(RequestLog.cost_usd).order_by(RequestLog.id))).all() == [
             pytest.approx(expected) for _, _, expected in rows
         ]
+
+
+@pytest.mark.asyncio
+async def test_repair_december_2026_gpt6_models_preview_and_apply(db_setup):
+    when = datetime(2026, 11, 20, 10)
+    # 100k input (50k cached, 10k cache_write => 52.5k weighted uncached), 100k output.
+    rows = [
+        ("gpt-6.2-astra", "default", 4.44),
+        ("gpt-6.2-astra", "ultrafast", 13.32),
+        ("gpt-6.2-sol", "default", 1.11),
+        ("gpt-6.1-terra", "default", 0.555),
+        ("gpt-6.3-astra", "priority", 8.88),
+    ]
+    async with SessionLocal() as session:
+        for index, (model, service_tier, _) in enumerate(rows):
+            session.add(
+                RequestLog(
+                    request_id=f"repair-dec-{index}",
+                    requested_at=when,
+                    model=model,
+                    service_tier=service_tier,
+                    status="success",
+                    input_tokens=100_000,
+                    cached_input_tokens=50_000,
+                    cache_write_tokens=10_000,
+                    output_tokens=100_000,
+                    cost_usd=None,
+                )
+            )
+        await session.commit()
+
+        target_models = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra"]
+        preview = await repair_cost_estimates(session, models=target_models, since=when)
+        assert preview.scanned == 5
+        assert preview.changed == 5
+        assert preview.missing_cache_write_counts == 0
+        assert preview.delta_usd == pytest.approx(sum(expected for _, _, expected in rows))
+
+        await session.rollback()
+        applied = await repair_cost_estimates(session, models=target_models, since=when, apply=True)
+        assert applied.changed == 5
+        assert (await session.scalars(select(RequestLog.cost_usd).order_by(RequestLog.id))).all() == [
+            pytest.approx(expected) for _, _, expected in rows
+        ]

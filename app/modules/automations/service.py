@@ -1118,11 +1118,13 @@ class AutomationsService:
         account_ids_to_try = _prioritize_forced_account(account_ids_to_try, forced_account_id_for_priority)
         run_model = run.model or job.model
         run_reasoning_effort = run.reasoning_effort
-        # Client-plane efforts (``ultra``) must be aliased to their wire-safe
-        # value (``max``) here because the compact ping bypasses the proxy
-        # request-policy path that performs this rewrite for proxied traffic.
+        # Client-plane efforts (``ultra``, ``persistent``) must be aliased to
+        # their wire-safe values here because the compact ping bypasses the
+        # proxy request-policy path that performs this rewrite for proxied traffic.
         wire_reasoning_effort = (
-            resolve_wire_reasoning_effort(run_reasoning_effort) if run_reasoning_effort is not None else None
+            resolve_wire_reasoning_effort(run_reasoning_effort, model=run_model)
+            if run_reasoning_effort is not None
+            else None
         )
         run_prompt = run.prompt or job.prompt
 
@@ -2130,7 +2132,7 @@ def _normalize_reasoning_effort(value: str | None, *, model_slug: str) -> str | 
     normalized = value.strip().lower()
     if not normalized:
         return None
-    allowed = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+    allowed = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
     if normalized not in allowed:
         raise AutomationValidationError(
             f"Unsupported reasoning effort: {value}",

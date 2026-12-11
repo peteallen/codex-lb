@@ -1296,7 +1296,7 @@ async def test_dashboard_models_exposes_extended_reasoning_efforts(async_client)
         models[0],
         supported_reasoning_levels=tuple(
             ReasoningLevel(effort=effort, description=effort)
-            for effort in ("low", "medium", "high", "xhigh", "max", "ultra")
+            for effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
         ),
         default_reasoning_level="low",
     )
@@ -1306,7 +1306,7 @@ async def test_dashboard_models_exposes_extended_reasoning_efforts(async_client)
 
     assert response.status_code == 200
     model = next(item for item in response.json()["models"] if item["id"] == "gpt-5.6-sol")
-    assert model["supportedReasoningEfforts"] == ["low", "medium", "high", "xhigh", "max", "ultra"]
+    assert model["supportedReasoningEfforts"] == ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
     assert model["defaultReasoningEffort"] == "low"
 
 

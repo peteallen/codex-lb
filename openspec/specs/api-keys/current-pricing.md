@@ -2,18 +2,22 @@
 
 The estimates answer “what would the reported tokens cost at the published OpenAI API rate?” They are not ChatGPT subscription charges or credit usage. The registry is a verified snapshot, not a live pricing feed.
 
-Sources fetched September 29, 2026:
+Sources fetched December 11, 2026:
 
 - [Official API pricing](https://developers.openai.com/api/docs/pricing): Standard, Fast, Flex, and Ultrafast rates for the current flagship models.
-- [GPT-6.1 Sol model details](https://developers.openai.com/api/docs/models/gpt-6.1-sol): 1,050,000-token context, long-context threshold and tier multipliers.
+- [GPT-6.3 Astra model details](https://developers.openai.com/api/docs/models/gpt-6.3-astra): 1,050,000-token context, long-context threshold, Fast mode support (no Ultrafast or Flex), native audio/video, and persistent reasoning.
+- [GPT-6.2 Astra model details](https://developers.openai.com/api/docs/models/gpt-6.2-astra): Standard, Fast, long-context, and promotional 3x Ultrafast rates (through February 28, 2027 Pacific time; 6x starting March 1, 2027; no Flex).
+- [GPT-6.2 Sol model details](https://developers.openai.com/api/docs/models/gpt-6.2-sol): Standard, Fast, long-context, and promotional 3x Ultrafast rates (through February 28, 2027 Pacific time; 6x starting March 1, 2027; no Flex).
+- [GPT-6.1 Terra model details](https://developers.openai.com/api/docs/models/gpt-6.1-terra): Standard, Fast, Flex, and long-context rates.
+- [GPT-6.1 Sol model details](https://developers.openai.com/api/docs/models/gpt-6.1-sol): 1,050,000-token context, long-context threshold, Fast, Flex, and Ultrafast rates.
 - [GPT-6 Sol model details](https://developers.openai.com/api/docs/models/gpt-6-sol): model identity and supported API tiers.
 - [GPT-6 Luna model details](https://developers.openai.com/api/docs/models/gpt-6-luna): model identity and supported API tiers.
 - [Astra model details](https://developers.openai.com/api/docs/models/gpt-6-astra): long context begins above 272,000 input tokens; input/cache rates double and output increases by 1.5 for the full request.
-- [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): cache writes are reported as `input_tokens_details.cache_write_tokens` and cost 1.25 times ordinary input for GPT-5.6 and later.
+- [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): cache writes are reported as `input_tokens_details.cache_write_tokens` and cost 1.25 times ordinary input (30m retention) for GPT-5.6 and later.
 
-The September 29 Standard short-context rates are `$2/$0.10/$10` per million input/cached-input/output tokens for GPT-6.1 Sol, `$2/$0.20/$10` for GPT-6 Sol, and `$0.10/$0.01/$0.50` for GPT-6 Luna. Cache writes are 1.25 times the applicable input rate. Above 272,000 input tokens, input and cache rates double and output is multiplied by 1.5 for the full request. Fast is twice Standard and Flex is half Standard.
+The December 11 Standard short-context rates (per million input / cached-input / output tokens) are `$8/$0.40/$40` for GPT-6.3 Astra and GPT-6.2 Astra, `$2/$0.10/$10` for GPT-6.2 Sol and GPT-6.1 Sol, `$1/$0.05/$5` for GPT-6.1 Terra, `$2/$0.20/$10` for GPT-6 Sol, `$0.10/$0.01/$0.50` for GPT-6 Luna, and `$5/$0.50/$30` for GPT-5.6 Sol (after its November 21 promotional rate ended). Cache writes are 1.25 times the applicable input rate. Above 272,000 input tokens, input and cache rates double and output is multiplied by 1.5 for the full request. Fast is twice Standard. Flex (where supported) is half Standard; GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol do not support Flex processing.
 
-Astra Ultrafast is a separate API tier at `$60/$6/$300` per million short-context input/cached-input/output tokens and `$120/$12/$450` above the long-context threshold. Ultrafast cache writes are 1.25 times the applicable input rate. Fast API rates for Astra and GPT-5.6 are twice Standard; ChatGPT's subscription usage multipliers do not apply to API estimates. GPT-5.6 Sol's current promotional API rate is published through at least November 21, 2026. Spark has no published API price, so its estimate is unavailable.
+Ultrafast API rates are `$24/$1.20/$120` short (`$48/$2.40/$180` long) for GPT-6.2 Astra, `$6/$0.30/$30` short (`$12/$0.60/$45` long) for GPT-6.2 Sol (both 3x promotional through February 28, 2027, rising to 6x on March 1, 2027), `$12/$0.60/$60` short (`$24/$1.20/$90` long) for GPT-6.1 Sol, and `$60/$6/$300` short (`$120/$12/$450` long) for GPT-6 Astra. GPT-6.3 Astra does not support Ultrafast mode. Ultrafast cache writes are 1.25 times the applicable input rate. Fast API rates for Astra and GPT-5.6+ are twice Standard; ChatGPT's subscription usage multipliers do not apply to API estimates. Spark has no published API price, so its estimate is unavailable.
 
 For example, Standard Astra with 200,000 input tokens, including 100,000 cache reads and 40,000 cache writes, plus 100,000 output tokens costs $6.20. The input segment includes $0.60 ordinary input and $0.50 cache writes; cached input costs $0.10 and output costs $5.00. The same usage at Astra Ultrafast costs $37.20.
 
@@ -27,11 +31,9 @@ After migrating the target database and deploying the code, preview the exact st
 
 ```sh
 .venv/bin/python -m scripts.repair_cost_estimates \
-  --model gpt-6-astra \
-  --model gpt-6.1-sol \
-  --model gpt-6-sol \
-  --model gpt-6-luna \
-  --since 2026-09-01
+  --model gpt-6.2-astra \
+  --model gpt-6.2-sol \
+  --model gpt-6.1-terra
 ```
 
 Repeat `--model` to include aliases or other models recorded in the database. Dates are interpreted as UTC; `--since` is inclusive and `--until` is exclusive. The default is a read-only preview. Review the changed-row count, USD difference, and missing-cache-write count, back up the database, then run the identical command with `--apply`. Applied repairs commit in batches of 500 rows; rerunning safely resumes any interrupted repair. A missing aggregate stops and rolls back the current batch rather than overwriting unrelated history.

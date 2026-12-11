@@ -2218,6 +2218,60 @@ def test_apply_api_key_enforcement_to_chat_payload_aliases_ultra_to_max():
     assert payload["reasoning"] == {"effort": "max"}
 
 
+def test_normalize_unsupported_reasoning_effort_aliases_persistent_to_disabled():
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-6.3-astra",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="persistent")
+    registry = _build_registry_with_model(
+        "gpt-6.3-astra",
+        ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    )
+
+    proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "disabled"
+
+
+def test_normalize_unsupported_reasoning_effort_uses_model_multi_agent_effort_for_ultra():
+    from dataclasses import replace
+
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-6.3-astra",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="ultra")
+    registry = _build_registry_with_model(
+        "gpt-6.3-astra",
+        ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    )
+    snapshot = registry.get_snapshot()
+    assert snapshot is not None
+    model_with_override = replace(
+        snapshot.models["gpt-6.3-astra"],
+        raw={**snapshot.models["gpt-6.3-astra"].raw, "multi_agent_reasoning_effort": "xhigh"},
+    )
+    snapshot.models["gpt-6.3-astra"] = model_with_override
+    registry._metadata_models = {"gpt-6.3-astra": model_with_override}
+
+    proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "xhigh"
+
+
 def test_normalize_responses_request_payload_preserves_backend_codex_image_generation_with_function_tools():
     function_tool = {
         "type": "function",

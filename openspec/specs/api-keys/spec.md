@@ -898,7 +898,7 @@ The API key create and edit dialogs SHALL display assigned-account quota badges 
 
 The dashboard API key CRUD surface MUST allow callers to persist optional
 enforced reasoning efforts advertised by the model catalog, including extended
-GPT-5.6 efforts `max` and `ultra`.
+efforts `max`, `ultra`, and `persistent`.
 
 #### Scenario: API key accepts extended enforced reasoning effort on create
 
@@ -1230,11 +1230,11 @@ When API-key authentication and proxy-header trust are disabled, a loopback sock
 
 When computing API-key usage, request-log, reservation, or aggregate cost for the canonical GPT-5.6 models, the system MUST use these USD-per-1M-token rates
 for input, cached input, and output, as published by the official OpenAI API
-pricing table on August 26, 2026:
+pricing table on December 11, 2026:
 
 | Model | Standard short | Fast/priority short | Flex short | Standard long | Fast/priority long | Flex long |
 | --- | --- | --- | --- | --- | --- | --- |
-| `gpt-5.6-sol` | `4 / 0.40 / 20` | `8 / 0.80 / 40` | `2 / 0.20 / 10` | `8 / 0.80 / 30` | `16 / 1.60 / 60` | `4 / 0.40 / 15` |
+| `gpt-5.6-sol` | `5 / 0.50 / 30` | `10 / 1.00 / 60` | `2.50 / 0.25 / 15` | `10 / 1.00 / 45` | `20 / 2.00 / 90` | `5 / 0.50 / 22.50` |
 | `gpt-5.6-terra` | `2 / 0.20 / 12` | `4 / 0.40 / 24` | `1 / 0.10 / 6` | `4 / 0.40 / 18` | `8 / 0.80 / 36` | `2 / 0.20 / 9` |
 | `gpt-5.6-luna` | `0.20 / 0.02 / 1.20` | `0.40 / 0.04 / 2.40` | `0.10 / 0.01 / 0.60` | `0.40 / 0.04 / 1.80` | `0.80 / 0.08 / 3.60` | `0.20 / 0.02 / 0.90` |
 
@@ -1247,10 +1247,10 @@ Batch rates, regional-processing uplifts, and cache-write rates MUST NOT be
 introduced into this contract without corresponding proxy request and usage
 fields.
 
-#### Scenario: Sol standard usage uses the current promotional rate
+#### Scenario: Sol standard usage uses the current published rate
 
 - **WHEN** a short-context Standard request for `gpt-5.6` or `gpt-5.6-sol` has 200,000 input tokens and one million output tokens
-- **THEN** the token cost is `$20.80`
+- **THEN** the token cost is `$31.00`
 
 #### Scenario: Terra standard usage uses the current rate
 
@@ -1273,13 +1273,13 @@ fields.
 #### Scenario: Sol Fast long-context usage uses the published long-context row
 
 - **WHEN** a `gpt-5.6-sol` Fast request has 300,000 input tokens, 50,000 cached input tokens, and 100,000 output tokens
-- **THEN** the token cost is `$10.08`
+- **THEN** the token cost is `$14.10`
 - **AND** the system does not reuse the short-context Fast rates
 
 #### Scenario: Sol Flex long-context usage uses the published long-context row
 
 - **WHEN** a `gpt-5.6-sol` Flex request has 300,000 input tokens, 50,000 cached input tokens, and 100,000 output tokens
-- **THEN** the token cost is `$2.52`
+- **THEN** the token cost is `$3.525`
 
 #### Scenario: Versioned aliases use canonical GPT-5.6 pricing
 
@@ -1346,3 +1346,23 @@ The calculator MUST price gpt-6-astra Ultrafast at 60/6/300 USD per million shor
 #### Scenario: Actual Standard response overrides requested Ultrafast
 - **WHEN** a request asks for ultrafast but the response reports default
 - **THEN** the calculator uses Standard rates
+
+### Requirement: December 2026 GPT-6.1 Terra, GPT-6.2, and GPT-6.3 Astra models have complete API cost estimates
+
+The pricing registry MUST recognize `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.1-terra` and their dated (`-20*`) and `-snapshot` aliases, using the official OpenAI API rates verified December 11, 2026 (USD per 1M input / cached-input / output tokens):
+
+- `gpt-6.3-astra`: Standard `8 / 0.40 / 40` through 272,000 input tokens and `16 / 0.80 / 60` above 272,000 input tokens; Fast/priority `16 / 0.80 / 80` short and `32 / 1.60 / 120` long; cache writes `1.25x` effective input rate; no Flex or Ultrafast rates.
+- `gpt-6.2-astra`: Standard `8 / 0.40 / 40` short and `16 / 0.80 / 60` long; Fast/priority `16 / 0.80 / 80` short and `32 / 1.60 / 120` long; Ultrafast `24 / 1.20 / 120` short and `48 / 2.40 / 180` long (3x promotional rate through February 28, 2027); cache writes `1.25x` effective input rate; no Flex rates.
+- `gpt-6.2-sol`: Standard `2 / 0.10 / 10` short and `4 / 0.20 / 15` long; Fast/priority `4 / 0.20 / 20` short and `8 / 0.40 / 30` long; Ultrafast `6 / 0.30 / 30` short and `12 / 0.60 / 45` long (3x promotional rate through February 28, 2027); cache writes `1.25x` effective input rate; no Flex rates.
+- `gpt-6.1-terra`: Standard `1 / 0.05 / 5` short and `2 / 0.10 / 7.50` long; Fast/priority `2 / 0.10 / 10` short and `4 / 0.20 / 15` long; Flex `0.50 / 0.025 / 2.50` short and `1 / 0.05 / 3.75` long; cache writes `1.25x` effective input rate; no Ultrafast rates.
+
+`gpt-6.1-sol` MUST additionally price Ultrafast at `12 / 0.60 / 60` short and `24 / 1.20 / 90` long. Reservation, settlement, request-log, and cost-repair paths MUST use the same rates.
+
+#### Scenario: GPT-6.2 Astra prices Standard, Fast, Ultrafast, cache writes, and long context
+- **WHEN** `gpt-6.2-astra` usage reports 200,000 input, 100,000 cached input, 40,000 cache-write, and 100,000 output tokens
+- **THEN** Standard cost is `$4.92`, Fast/priority cost is `$9.84`, and Ultrafast cost is `$14.76`
+
+#### Scenario: GPT-6.3 Astra prices Standard and Fast without inventing Ultrafast or Flex discounts
+- **WHEN** `gpt-6.3-astra` usage reports 200,000 input, 100,000 cached input, 40,000 cache-write, and 100,000 output tokens
+- **THEN** Standard cost is `$4.92` and Fast/priority cost is `$9.84`
+- **AND** unsupported `flex` or `ultrafast` tiers fall back to Standard rates

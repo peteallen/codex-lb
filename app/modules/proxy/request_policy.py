@@ -37,13 +37,14 @@ _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS: frozenset[str] = frozenset({"minimal"})
 _DEFAULT_REASONING_EFFORT_FALLBACK = "low"
 
 # Client-plane reasoning efforts the reference Codex client never sends on the
-# wire. GPT-5.6 Sol/Terra advertise ``ultra`` in their catalog entries, but the
-# official client rewrites it to ``max`` before building the Responses request
-# (``reasoning_effort_for_request`` in codex-rs ``core/src/client.rs`` at
-# rust-v0.144.1); ``ultra``'s extra effect (proactive multi-agent mode) is
-# purely client-side. Mirror that aliasing for API-key enforcement and raw
-# API callers so the upstream backend only ever sees wire-safe values.
-_REASONING_EFFORT_WIRE_ALIASES: dict[str, str] = {"ultra": "max"}
+# wire. GPT-5.6+ models advertise ``ultra`` (proactive multi-agent mode) and
+# GPT-6.3 Astra advertises ``persistent`` (long-running mode). The official
+# client resolves these before sending requests (``ModelInfo::resolve_reasoning_effort``
+# in codex-rs ``protocol/src/openai_models/reasoning_effort.rs``):
+# ``ultra`` resolves to the model's ``multi_agent_reasoning_effort`` (falling
+# back to ``max``) and ``persistent`` maps to ``disabled``. Mirror that aliasing
+# for API-key enforcement and raw API callers so upstream only sees wire-safe values.
+_REASONING_EFFORT_WIRE_ALIASES: dict[str, str] = {"ultra": "max", "persistent": "disabled"}
 
 # Cursor exposes GPT-5 family model labels with UI suffixes such as "Extra
 # High Fast". The ChatGPT/Codex upstream accepts the canonical GPT-5-family
@@ -100,17 +101,55 @@ _MODEL_ALIAS_TOKENS: frozenset[str] = frozenset(
 _UPSTREAM_OMIT_SERVICE_TIERS: frozenset[str] = frozenset({"auto", "default"})
 
 
-def resolve_wire_reasoning_effort(effort: str) -> str:
+def _resolve_model_ultra_reasoning_effort(
+    model: str | None,
+    *,
+    registry: ModelRegistry,
+) -> str | None:
+    if not model:
+        return None
+    normalized_model = model.strip().lower()
+    models = registry.get_models_for_metadata()
+    upstream = models.get(model) or models.get(normalized_model)
+    if upstream is None:
+        return None
+    candidate = upstream.raw.get("multi_agent_reasoning_effort")
+    if not isinstance(candidate, str):
+        return None
+    normalized_candidate = candidate.strip().lower()
+    if not normalized_candidate or normalized_candidate == "ultra":
+        return None
+    supported = {level.effort.strip().lower() for level in upstream.supported_reasoning_levels if level.effort.strip()}
+    if supported and normalized_candidate not in supported:
+        return None
+    return normalized_candidate
+
+
+def resolve_wire_reasoning_effort(
+    effort: str,
+    *,
+    model: str | None = None,
+    registry: ModelRegistry | None = None,
+) -> str:
     """Return the wire-safe value for a client-plane reasoning effort.
 
     The reference Codex client rewrites client-plane efforts (``ultra`` ->
-    ``max``) before building the upstream Responses request; every codex-lb
-    code path that builds an upstream payload directly (proxy enforcement,
-    automation compact pings) applies the same aliasing so the upstream
-    backend never sees a client-plane literal. Unknown values pass through
-    unchanged.
+    model ``multi_agent_reasoning_effort`` or ``max``; ``persistent`` ->
+    ``disabled``) before building the upstream Responses request; every
+    codex-lb code path that builds an upstream payload directly (proxy
+    enforcement, automation compact pings) applies the same aliasing so the
+    upstream backend never sees a client-plane literal. Unknown values pass
+    through unchanged.
     """
-    return _REASONING_EFFORT_WIRE_ALIASES.get(effort.strip().lower(), effort)
+    normalized = effort.strip().lower()
+    if normalized == "ultra" and model:
+        resolved = _resolve_model_ultra_reasoning_effort(
+            model,
+            registry=registry or get_model_registry(),
+        )
+        if resolved is not None:
+            return resolved
+    return _REASONING_EFFORT_WIRE_ALIASES.get(normalized, effort)
 
 
 def validate_model_access(api_key: ApiKeyData | None, model: str | None) -> None:
@@ -142,7 +181,7 @@ def apply_api_key_enforcement(
     normalize_upstream_model_alias(payload, prohibit_fast_mode=prohibit_fast_mode)
 
     if api_key is None:
-        normalize_unsupported_reasoning_effort(payload)
+        normalize_unsupported_reasoning_effort(payload, registry=registry)
         return False
 
     if api_key.enforced_model:
@@ -185,7 +224,7 @@ def apply_api_key_enforcement(
                 api_key.enforced_reasoning_effort,
             )
 
-    normalize_unsupported_reasoning_effort(payload)
+    normalize_unsupported_reasoning_effort(payload, registry=registry)
 
     service_tier_was_enforced = False
     if api_key.enforced_service_tier is not None:
@@ -318,7 +357,9 @@ def apply_api_key_enforcement_to_chat_payload(
         return
 
     if api_key.enforced_reasoning_effort is not None:
-        enforced_effort = resolve_wire_reasoning_effort(api_key.enforced_reasoning_effort)
+        model_value = payload.get("model")
+        model_slug = model_value if isinstance(model_value, str) else None
+        enforced_effort = resolve_wire_reasoning_effort(api_key.enforced_reasoning_effort, model=model_slug)
         payload["reasoning_effort"] = enforced_effort
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, dict):
@@ -474,8 +515,12 @@ def normalize_unsupported_reasoning_effort(
     requested_effort = payload.reasoning.effort
     normalized_effort = requested_effort.strip().lower()
 
-    wire_alias = _REASONING_EFFORT_WIRE_ALIASES.get(normalized_effort)
-    if wire_alias is not None:
+    if normalized_effort in _REASONING_EFFORT_WIRE_ALIASES:
+        wire_alias = resolve_wire_reasoning_effort(
+            requested_effort,
+            model=payload.model,
+            registry=registry,
+        )
         payload.reasoning.effort = wire_alias
         logger.info(
             "reasoning_effort_wire_aliased request_id=%s model=%s requested_effort=%s aliased_effort=%s",
