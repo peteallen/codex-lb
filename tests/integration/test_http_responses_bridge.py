@@ -15305,3 +15305,303 @@ async def test_v1_responses_http_bridge_quarantined_unsafe_full_resend_dispatche
     fresh_payload = json.loads(fresh_upstream.sent_text[0])
     assert "previous_response_id" not in fresh_payload
     assert fresh_payload["input"] == unsafe_suffix_resend
+
+
+def _install_scripted_bridge_upstreams(
+    monkeypatch: pytest.MonkeyPatch,
+    account: Account,
+    upstreams: list[Any],
+) -> list[int]:
+    """Serve ``upstreams`` in order, one per upstream websocket connect.
+
+    Returns a one-item list holding the number of connects so far.
+    """
+    connect_count = [0]
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        connect_count[0] += 1
+        return upstreams[connect_count[0] - 1]
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    return connect_count
+
+
+def _active_http_bridge_quarantine_entries(service: proxy_module.ProxyService) -> list[Any]:
+    return [
+        entry
+        for entry in http_bridge_quarantine_module._http_bridge_quarantine_registry(service).values()
+        if entry.quarantined_until > time.monotonic()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_replays_full_resend_unanchored_after_injected_anchor_not_found(
+    async_client, app_instance, monkeypatch
+):
+    """Regression for the 2026-11-06 ``stream_incomplete`` burst.
+
+    The client sends a full resend with no ``previous_response_id``. codex-lb
+    trims the stored prefix and injects the last completed response id; the
+    upstream connection no longer honors it and answers
+    ``previous_response_not_found``. Re-sending the same anchor cannot succeed,
+    but the client's own request can, so the bridge must replay it unanchored
+    instead of failing the turn, and must stop anchoring until a response
+    completes again.
+    """
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_injected_anchor_rejected",
+        "http-bridge-injected-anchor-rejected@example.com",
+    )
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    http_bridge_quarantine_module._http_bridge_quarantine_registry(service).clear()
+    first_upstream = _FakeBridgeUpstreamWebSocket("resp_injected_source")
+    rejecting_upstream = _PreviousResponseNotFoundUpstreamWebSocket()
+    recovered_upstream = _FakeBridgeUpstreamWebSocket("resp_injected_recovered")
+    connect_count = _install_scripted_bridge_upstreams(monkeypatch, account, [first_upstream, recovered_upstream])
+    quarantine_reasons: list[str] = []
+    original_quarantine = http_bridge_quarantine_module._quarantine_http_bridge_session
+
+    def recording_quarantine(service_arg, session_arg, *, reason):
+        quarantine_reasons.append(reason)
+        original_quarantine(service_arg, session_arg, reason=reason)
+
+    monkeypatch.setattr(http_bridge_quarantine_module, "_quarantine_http_bridge_session", recording_quarantine)
+
+    # The turn-state header makes the bridge session a true Codex continuity
+    # session, which is what arms the session-level anchor injection.
+    session_headers = {
+        "x-codex-session-id": "injected-anchor-rejected",
+        "x-codex-turn-state": "injected-anchor-rejected-turn",
+    }
+    history = [
+        {"role": "user", "content": [{"type": "input_text", "text": "first question"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "first answer"}]},
+    ]
+    first = await asyncio.wait_for(
+        async_client.post(
+            "/v1/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": history},
+            headers=session_headers,
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["id"] == "resp_injected_source_1"
+
+    # The connection that produced the anchor goes away: the next anchored
+    # request lands on an upstream connection that does not know it.
+    async with service._http_bridge_lock:
+        session = next(iter(service._http_bridge_sessions.values()))
+        await _replace_http_bridge_upstream_reader(
+            service,
+            session,
+            cast(proxy_module.UpstreamWebSocket, rejecting_upstream),
+        )
+
+    full_resend = [
+        *history,
+        {"role": "user", "content": [{"type": "input_text", "text": "second question"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "second answer"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "third question"}]},
+    ]
+    second = await asyncio.wait_for(
+        async_client.post(
+            "/v1/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": full_resend},
+            headers=session_headers,
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    # The rejected request was the proxy-anchored, prefix-trimmed form ...
+    assert len(rejecting_upstream.sent_text) == 1
+    rejected_payload = json.loads(rejecting_upstream.sent_text[0])
+    assert rejected_payload["previous_response_id"] == "resp_injected_source_1"
+    assert rejected_payload["input"] == full_resend[len(history) :]
+    # ... and the client still gets a completed response from an unanchored
+    # replay of its own complete request, on a fresh connection.
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] == "resp_injected_recovered_1"
+    assert connect_count[0] == 2
+    assert len(recovered_upstream.sent_text) == 1
+    replayed_payload = json.loads(recovered_upstream.sent_text[0])
+    assert "previous_response_id" not in replayed_payload
+    assert replayed_payload["input"] == full_resend
+    assert quarantine_reasons == [http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_REJECTED_ANCHOR_REASON]
+    # The completed replay clears the quarantine, so anchoring resumes against
+    # the new response id rather than the rejected one.
+    assert not _active_http_bridge_quarantine_entries(service)
+
+    follow_up = [*full_resend, {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}]
+    follow_up.append({"role": "user", "content": [{"type": "input_text", "text": "fourth question"}]})
+    third = await asyncio.wait_for(
+        async_client.post(
+            "/v1/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": follow_up},
+            headers=session_headers,
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert third.status_code == 200, third.text
+    assert connect_count[0] == 2
+    assert len(recovered_upstream.sent_text) == 2
+    anchored_payload = json.loads(recovered_upstream.sent_text[1])
+    assert anchored_payload["previous_response_id"] == "resp_injected_recovered_1"
+    assert anchored_payload["input"] == follow_up[len(full_resend) :]
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_client_supplied_anchor_rejection_is_not_replayed_unanchored(
+    async_client, app_instance, monkeypatch
+):
+    """A ``previous_response_id`` the client supplied itself is not codex-lb's
+    to drop: the existing anchored rebind still applies, and nothing is
+    quarantined."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_client_anchor_rejected",
+        "http-bridge-client-anchor-rejected@example.com",
+    )
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    http_bridge_quarantine_module._http_bridge_quarantine_registry(service).clear()
+    first_upstream = _FakeBridgeUpstreamWebSocket("resp_client_anchor_source")
+    recovered_upstream = _FakeBridgeUpstreamWebSocket("resp_client_anchor_recovered")
+    connect_count = _install_scripted_bridge_upstreams(monkeypatch, account, [first_upstream, recovered_upstream])
+
+    first = await asyncio.wait_for(
+        async_client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "hello",
+                "prompt_cache_key": "client-anchor-rejected",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first.status_code == 200, first.text
+    first_id = first.json()["id"]
+
+    async with service._http_bridge_lock:
+        session = next(iter(service._http_bridge_sessions.values()))
+        await _replace_http_bridge_upstream_reader(
+            service,
+            session,
+            cast(proxy_module.UpstreamWebSocket, _PreviousResponseNotFoundUpstreamWebSocket()),
+        )
+
+    second = await asyncio.wait_for(
+        async_client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "hello-again",
+                "prompt_cache_key": "client-anchor-rejected",
+                "previous_response_id": first_id,
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    assert second.status_code == 200, second.text
+    assert connect_count[0] == 2
+    assert len(recovered_upstream.sent_text) == 1
+    assert json.loads(recovered_upstream.sent_text[0])["previous_response_id"] == first_id
+    assert not _active_http_bridge_quarantine_entries(service)
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_rejected_injected_anchor_quarantine_blocks_session_reuse(
+    async_client, app_instance, monkeypatch
+):
+    """After upstream rejects an injected anchor, the next full resend must not
+    attach to the connection that rejected it (the 2026-11-06 ``no close
+    frame`` failures came from re-using that socket) and must not be anchored."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_rejected_anchor_reuse",
+        "http-bridge-rejected-anchor-reuse@example.com",
+    )
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    http_bridge_quarantine_module._http_bridge_quarantine_registry(service).clear()
+    first_upstream = _FakeBridgeUpstreamWebSocket("resp_rejected_reuse_source")
+    fresh_upstream = _FakeBridgeUpstreamWebSocket("resp_rejected_reuse_fresh")
+    connect_count = _install_scripted_bridge_upstreams(monkeypatch, account, [first_upstream, fresh_upstream])
+
+    session_headers = {
+        "x-codex-session-id": "rejected-anchor-reuse",
+        "x-codex-turn-state": "rejected-anchor-reuse-turn",
+    }
+    history = [
+        {"role": "user", "content": [{"type": "input_text", "text": "first question"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "first answer"}]},
+    ]
+    first = await asyncio.wait_for(
+        async_client.post(
+            "/v1/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": history},
+            headers=session_headers,
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first.status_code == 200, first.text
+
+    # What the reader records when upstream answers ``previous_response_not_found``
+    # for an anchor codex-lb injected over a full resend.
+    async with service._http_bridge_lock:
+        session = next(iter(service._http_bridge_sessions.values()))
+    http_bridge_quarantine_module._record_http_bridge_quarantine_rejected_injected_anchor(service, session)
+    assert _active_http_bridge_quarantine_entries(service)
+
+    full_resend = [
+        *history,
+        {"role": "user", "content": [{"type": "input_text", "text": "second question"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "second answer"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "third question"}]},
+    ]
+    second = await asyncio.wait_for(
+        async_client.post(
+            "/v1/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": full_resend},
+            headers=session_headers,
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] == "resp_rejected_reuse_fresh_1"
+    assert connect_count[0] == 2
+    assert len(first_upstream.sent_text) == 1
+    assert len(fresh_upstream.sent_text) == 1
+    fresh_payload = json.loads(fresh_upstream.sent_text[0])
+    assert "previous_response_id" not in fresh_payload
+    assert fresh_payload["input"] == full_resend
+    # The completed response on the fresh connection clears the quarantine.
+    assert not _active_http_bridge_quarantine_entries(service)

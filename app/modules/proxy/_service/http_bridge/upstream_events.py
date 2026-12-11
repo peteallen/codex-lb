@@ -64,8 +64,11 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _record_http_bridge_stuck_retire,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
+    _HTTP_BRIDGE_QUARANTINE_REJECTED_ANCHOR_REASON,
     _clear_http_bridge_quarantine,
+    _http_bridge_request_state_injected_anchor_over_full_resend,
     _record_http_bridge_quarantine_eventless_timeout,
+    _record_http_bridge_quarantine_rejected_injected_anchor,
     _record_http_bridge_quarantine_wedged_pending,
 )
 from app.modules.proxy._service.http_bridge.service_stubs import (
@@ -645,8 +648,13 @@ async def _cancel_http_bridge_reader_child(
 async def _clear_durable_http_bridge_response_anchor(
     service: Any,
     session: "_HTTPBridgeSession",
+    *,
+    detail: str = _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
 ) -> None:
-    """Invalidate a durable proxy-injected anchor that proved eventless.
+    """Invalidate a durable proxy-injected anchor that proved unusable.
+
+    ``detail`` names why (an eventless timeout, or upstream rejecting the
+    anchor as not found) in the ``durable_anchor_invalidated`` event.
 
     Runs while ``session`` still owns the durable row (before retirement
     releases the lease), so the fenced write lands under the session's own
@@ -661,7 +669,7 @@ async def _clear_durable_http_bridge_response_anchor(
             owner_epoch=session.durable_owner_epoch,
         )
     except Exception:
-        logger.warning("Failed to clear durable HTTP bridge response anchor after stuck timeout", exc_info=True)
+        logger.warning("Failed to clear durable HTTP bridge response anchor detail=%s", detail, exc_info=True)
         return
     if lookup is None or lookup.owner_epoch != session.durable_owner_epoch or lookup.latest_response_id is not None:
         # None means the durable row is gone entirely (e.g. purged); an
@@ -675,10 +683,30 @@ async def _clear_durable_http_bridge_response_anchor(
         session.key,
         account_id=session.account.id,
         model=session.request_model,
-        detail=_HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
+        detail=detail,
         cache_key_family=session.key.affinity_kind,
         model_class=_extract_model_class(session.request_model) if session.request_model else None,
     )
+
+
+async def _discard_http_bridge_rejected_injected_anchor(
+    service: Any,
+    session: "_HTTPBridgeSession",
+) -> None:
+    """Stop re-using an anchor codex-lb injected and upstream reported as not found.
+
+    Clears the durable anchor (so no attach path re-injects it) and
+    quarantines the session key (so the next full-resend request takes the
+    fresh-session, unanchored path instead of re-attaching to this
+    connection). Must run in the reader while ``session`` still owns the
+    durable row, like the eventless-timeout clear.
+    """
+    await _clear_durable_http_bridge_response_anchor(
+        service,
+        session,
+        detail=_HTTP_BRIDGE_QUARANTINE_REJECTED_ANCHOR_REASON,
+    )
+    _record_http_bridge_quarantine_rejected_injected_anchor(service, session)
 
 
 async def _abandon_durable_http_bridge_continuity(
@@ -1738,6 +1766,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             status_request_state.previous_response_not_found_rewritten = (
                 response_id is None and not has_other_pending_requests
             )
+            if _http_bridge_request_state_injected_anchor_over_full_resend(status_request_state):
+                await _discard_http_bridge_rejected_injected_anchor(self, session)
             event, payload, event_type, rewritten_text = _maybe_rewrite_websocket_previous_response_not_found_event(
                 request_state=status_request_state,
                 event=event,

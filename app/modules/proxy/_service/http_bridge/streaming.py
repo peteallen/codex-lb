@@ -80,6 +80,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_durable_lease_ttl_seconds,
     _http_bridge_durable_lookup_allows_turn_state_takeover,
     _http_bridge_is_context_overflow_error,
+    _http_bridge_is_previous_response_not_found_proxy_error,
     _http_bridge_is_previous_response_owner_unavailable,
     _http_bridge_models_compatible,
     _http_bridge_owner_lookup_unavailable_error_envelope,
@@ -108,6 +109,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _trim_http_bridge_previous_response_input_items,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
+    _http_bridge_request_state_injected_anchor_over_full_resend,
     _http_bridge_session_key_quarantined,
 )
 from app.modules.proxy._service.http_bridge.service_stubs import (
@@ -3176,6 +3178,14 @@ class _HTTPBridgeStreamingMixin:
                 effective_payload.previous_response_id is not None
                 and _http_bridge_should_attempt_local_previous_response_recovery(exc)
             )
+            # Upstream no longer honors an anchor codex-lb itself added to a
+            # payload that already carried the full history: re-sending the
+            # same anchor cannot succeed, but the client's own request can.
+            should_replay_rejected_injected_anchor_unanchored = (
+                should_attempt_previous_response_recovery
+                and _http_bridge_is_previous_response_not_found_proxy_error(exc)
+                and _http_bridge_request_state_injected_anchor_over_full_resend(request_state)
+            )
             should_attempt_context_overflow_fresh_turn_recovery = (
                 is_context_overflow
                 and effective_payload.previous_response_id is not None
@@ -3243,6 +3253,35 @@ class _HTTPBridgeStreamingMixin:
                     error_message="Upstream websocket closed before response.completed",
                 )
                 raise
+            elif should_replay_rejected_injected_anchor_unanchored:
+                if PROMETHEUS_AVAILABLE and bridge_durable_recover_total is not None:
+                    bridge_durable_recover_total.labels(path="injected_anchor_rejected").inc()
+                _log_http_bridge_event(
+                    "injected_anchor_rejected_replay",
+                    bridge_session_key,
+                    account_id=None,
+                    model=effective_payload.model,
+                    detail="outcome=replay_client_full_resend_without_previous_response_id",
+                    cache_key_family=bridge_session_key.affinity_kind,
+                    model_class=_extract_model_class(effective_payload.model) if effective_payload.model else None,
+                    owner_check_applied=True,
+                )
+                await self._reset_http_bridge_session_after_local_terminal_error(
+                    session,
+                    error_code="stream_incomplete",
+                    error_message="Upstream websocket closed before response.completed",
+                )
+                recovery_path = "injected_anchor_rejected"
+                # The client's own payload already carries the whole
+                # conversation, so it is replayable without the anchor. The
+                # synthetic interrupted-output injection used for anchored
+                # recovery does not apply: this replay is exactly the request
+                # the client sent, with whatever tool outputs it carries.
+                retry_payload = _http_bridge_payload_without_previous_response_id(untrimmed_effective_payload)
+                retry_previous_response_id = None
+                retry_request_stage = "reattach"
+                retry_preferred_account_id = request_state.preferred_account_id
+                allow_previous_response_recovery_rebind = False
             else:
                 if PROMETHEUS_AVAILABLE and bridge_durable_recover_total is not None:
                     bridge_durable_recover_total.labels(path="local_previous_response_error").inc()

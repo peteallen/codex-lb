@@ -2379,7 +2379,7 @@ def _http_bridge_previous_response_owner_unavailable_error() -> ProxyResponseErr
     )
 
 
-def _http_bridge_should_attempt_local_previous_response_recovery(exc: ProxyResponseError) -> bool:
+def _http_bridge_is_previous_response_not_found_proxy_error(exc: ProxyResponseError) -> bool:
     payload = exc.payload
     if not isinstance(payload, dict):
         return False
@@ -2387,18 +2387,22 @@ def _http_bridge_should_attempt_local_previous_response_recovery(exc: ProxyRespo
     if not isinstance(error, dict):
         return False
     code = error.get("code")
-    if code in {
-        "bridge_owner_unreachable",
-        "bridge_previous_response_not_found",
-        "previous_response_not_found",
-        "bridge_instance_mismatch",
-    }:
+    if code in {"bridge_previous_response_not_found", "previous_response_not_found"}:
         return True
     param_value = error.get("param")
     param = param_value.strip() if isinstance(param_value, str) and param_value.strip() else None
     message_value = error.get("message")
     message = message_value.strip() if isinstance(message_value, str) and message_value.strip() else None
     return _is_previous_response_not_found_error(code=code, param=param, message=message)
+
+
+def _http_bridge_should_attempt_local_previous_response_recovery(exc: ProxyResponseError) -> bool:
+    payload = exc.payload
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("code") in {"bridge_owner_unreachable", "bridge_instance_mismatch"}:
+            return True
+    return _http_bridge_is_previous_response_not_found_proxy_error(exc)
 
 
 def _http_bridge_is_previous_response_owner_unavailable(exc: ProxyResponseError) -> bool:

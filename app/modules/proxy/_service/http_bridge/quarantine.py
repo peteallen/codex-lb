@@ -35,6 +35,7 @@ _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES = 1024
 
 _HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON = "reattach_missing_response_created"
 _HTTP_BRIDGE_QUARANTINE_REPEATED_EVENTLESS_REASON = "repeated_eventless_timeout"
+_HTTP_BRIDGE_QUARANTINE_REJECTED_ANCHOR_REASON = "injected_anchor_previous_response_not_found"
 
 
 @dataclass(slots=True)
@@ -89,6 +90,37 @@ def _http_bridge_request_state_wedged_reattach(request_state: _WebSocketRequestS
         and getattr(request_state, "response_id", None) is None
         and getattr(request_state, "latency_response_created_ms", None) is None
         and getattr(request_state, "response_event_count", 0) > 0
+    )
+
+
+def _http_bridge_request_state_injected_anchor_over_full_resend(request_state: _WebSocketRequestState) -> bool:
+    """Whether codex-lb added the anchor to a payload that already carried the full history.
+
+    Only then can the anchor be dropped without losing context: the client's
+    own request is complete without it. A delta-only payload has no other way
+    to convey prior context (same boundary as the fenced eventless-anchor
+    clear), and a client-supplied anchor is the client's to recover.
+    """
+    return (
+        request_state.proxy_injected_previous_response_id
+        and request_state.proxy_injected_anchor_had_full_resend_payload
+    )
+
+
+def _record_http_bridge_quarantine_rejected_injected_anchor(
+    service: Any,
+    session: _HTTPBridgeSession,
+) -> None:
+    """Quarantine a key whose injected anchor upstream reported as not found.
+
+    Upstream no longer honors the anchor on this connection, so the next
+    full-resend request must take the fresh-session, unanchored path rather
+    than re-injecting it or re-attaching to the connection that rejected it.
+    """
+    _quarantine_http_bridge_session(
+        service,
+        session,
+        reason=_HTTP_BRIDGE_QUARANTINE_REJECTED_ANCHOR_REASON,
     )
 
 

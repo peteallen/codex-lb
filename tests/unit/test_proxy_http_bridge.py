@@ -25368,3 +25368,105 @@ async def test_http_bridge_has_live_local_session_treats_quarantined_as_absent()
         )
         is True
     )
+
+
+@pytest.mark.parametrize(
+    ("proxy_injected", "had_full_resend", "expected"),
+    [
+        pytest.param(True, True, True, id="injected_over_full_resend"),
+        pytest.param(True, False, False, id="injected_over_delta_only"),
+        pytest.param(False, True, False, id="client_supplied_anchor"),
+        pytest.param(False, False, False, id="no_proxy_anchor"),
+    ],
+)
+def test_injected_anchor_over_full_resend_only_matches_proxy_anchors_on_full_resends(
+    proxy_injected: bool,
+    had_full_resend: bool,
+    expected: bool,
+) -> None:
+    # Only an anchor codex-lb added on top of a payload that already carried the
+    # full history may be dropped: a delta-only request has no other way to
+    # convey prior context, and a client-supplied anchor is the client's to
+    # recover.
+    request_state = _make_eventless_http_bridge_owner()
+    request_state.proxy_injected_previous_response_id = proxy_injected
+    request_state.proxy_injected_anchor_had_full_resend_payload = had_full_resend
+
+    assert (
+        http_bridge_quarantine_module._http_bridge_request_state_injected_anchor_over_full_resend(request_state)
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "is_not_found", "attempts_local_recovery"),
+    [
+        pytest.param("bridge_previous_response_not_found", True, True, id="bridge_not_found"),
+        pytest.param("previous_response_not_found", True, True, id="upstream_not_found"),
+        pytest.param("bridge_owner_unreachable", False, True, id="owner_unreachable"),
+        pytest.param("bridge_instance_mismatch", False, True, id="instance_mismatch"),
+        pytest.param("stream_incomplete", False, False, id="stream_incomplete"),
+    ],
+)
+def test_previous_response_proxy_error_classifiers(
+    code: str,
+    is_not_found: bool,
+    attempts_local_recovery: bool,
+) -> None:
+    # Owner-unreachable and instance-mismatch errors still take the local
+    # recovery path, but they are not upstream rejections of an anchor and so
+    # must never be turned into an unanchored replay.
+    exc = ProxyResponseError(502, openai_error(code, "Upstream websocket closed before response.completed"))
+
+    assert http_bridge_helpers_module._http_bridge_is_previous_response_not_found_proxy_error(exc) is is_not_found
+    assert (
+        http_bridge_helpers_module._http_bridge_should_attempt_local_previous_response_recovery(exc)
+        is attempts_local_recovery
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_durable_row", [True, False], ids=["durable_row", "no_durable_row"])
+async def test_discard_rejected_injected_anchor_clears_durable_anchor_and_quarantines_key(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    has_durable_row: bool,
+) -> None:
+    session = _make_bridge_session(key_value="rejected-injected-anchor")
+    settings = _make_app_settings()
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    cleared_lookup = None
+    if has_durable_row:
+        session.durable_session_id = "durable-session-rejected"
+        session.durable_owner_epoch = 5
+        cleared_lookup = proxy_service.DurableBridgeLookup(
+            session_id="durable-session-rejected",
+            canonical_kind="session_header",
+            canonical_key="rejected-injected-anchor",
+            api_key_scope="__anonymous__",
+            account_id="acc-bridge",
+            owner_instance_id=settings.http_responses_session_bridge_instance_id,
+            owner_epoch=5,
+            lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+            state=HttpBridgeSessionState.ACTIVE,
+            latest_turn_state="http_turn_rejected",
+            latest_response_id=None,
+        )
+    durable_bridge = SimpleNamespace(clear_live_session_response_anchor=AsyncMock(return_value=cleared_lookup))
+    service = SimpleNamespace(_durable_bridge=durable_bridge)
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    await http_bridge_upstream_events_module._discard_http_bridge_rejected_injected_anchor(service, session)
+
+    # The key is quarantined whether or not a durable row exists, so the next
+    # full-resend request neither reuses this session nor re-injects the anchor.
+    assert session.quarantined is True
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is True
+    entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)[session.key]
+    assert entry.reason == http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_REJECTED_ANCHOR_REASON
+    if has_durable_row:
+        durable_bridge.clear_live_session_response_anchor.assert_awaited_once()
+        assert "event=durable_anchor_invalidated" in caplog.text
+    else:
+        durable_bridge.clear_live_session_response_anchor.assert_not_awaited()
+        assert "event=durable_anchor_invalidated" not in caplog.text
