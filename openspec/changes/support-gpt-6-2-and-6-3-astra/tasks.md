@@ -13,4 +13,4 @@
 
 - [x] 3.1 Add unit and integration tests for new pricing, cost repair, audio/video `file_id` extraction, and `persistent` reasoning effort (backend + frontend).
 - [x] 3.2 Run pytest, ruff, ty, frontend lint/typecheck/tests/build, and spec checks.
-- [ ] 3.3 Restart `codex-lb`, back up `.codex-lb/store.db`, preview and apply historical cost repair for `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.1-terra`, and verify updated reporting totals.
+- [x] 3.3 Restart `codex-lb`, back up `.codex-lb/store.db`, preview and apply historical cost repair for `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.1-terra`, and verify updated reporting totals.
