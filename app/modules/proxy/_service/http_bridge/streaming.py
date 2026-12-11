@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
 import logging
 import math
 from collections.abc import AsyncGenerator, Callable
@@ -77,6 +76,7 @@ from app.modules.proxy._service.http_bridge.capacity import (
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _effective_http_bridge_idle_ttl_seconds,
+    _evaluate_http_bridge_bypass,
     _http_bridge_durable_lease_ttl_seconds,
     _http_bridge_durable_lookup_allows_turn_state_takeover,
     _http_bridge_is_context_overflow_error,
@@ -129,8 +129,6 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _openai_error_envelope_from_response_failed_payload,
     _partial_output_proxy_error_event_block,
     _response_create_client_metadata,
-    _responses_request_contains_input_image,
-    _responses_request_uses_image_generation,
     _service_get_settings,
     _service_get_settings_cache,
     _service_time,
@@ -464,6 +462,22 @@ def _http_bridge_durable_owner_is_dead(
     owner_instance_is_dead = lookup.owner_instance_id is not None and lookup.owner_instance_id != current_instance
     process_epoch_is_dead = previous_process_epoch is not None and previous_process_epoch != current_process_epoch
     return owner_instance_is_dead or process_epoch_is_dead or not lookup.lease_is_active(now=utcnow())
+
+
+def _durable_lookup_matched_only_session_header(
+    lookup: DurableBridgeLookup | None,
+    *,
+    incoming_turn_state: str | None,
+) -> bool:
+    if lookup is None or incoming_turn_state is None:
+        return False
+    if lookup.matched_alias_kinds != ("session_header",):
+        return False
+    if lookup.canonical_kind == "turn_state_header" and lookup.canonical_key == incoming_turn_state:
+        return False
+    if lookup.latest_turn_state == incoming_turn_state:
+        return False
+    return True
 
 
 def _http_bridge_payload_is_account_neutral_fresh_replay(payload: ResponsesRequest) -> bool:
@@ -885,12 +899,11 @@ class _HTTPBridgeStreamingMixin:
         capacity_startup_ready_event: asyncio.Event | None = None,
     ) -> AsyncIterator[str]:
         dashboard_settings = await _service_get_settings_cache().get()
-        runtime_config = _http_bridge_runtime_config(dashboard_settings, _service_get_settings())
+        app_settings = _service_get_settings()
+        runtime_config = _http_bridge_runtime_config(dashboard_settings, app_settings)
         request_id = ensure_request_id()
         self._raise_for_unsupported_input_image_references(payload)
-        payload_size_estimate_bytes = len(
-            json.dumps(payload.to_payload(), ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-        )
+        bypass_decision = _evaluate_http_bridge_bypass(payload, app_settings)
         # File pins are process-local. A remote owner must trust only the
         # origin-resolved value carried by the authenticated forward context;
         # re-looking it up here would turn a valid cross-replica pin into a miss.
@@ -903,17 +916,16 @@ class _HTTPBridgeStreamingMixin:
             ("signed forwarding context", forwarded_file_owner_account_id),
             ("local file pin", local_file_owner_account_id),
         )
-        ws_payload_budget_bytes = _ws_transport_payload_budget_bytes(_service_get_settings())
-        if runtime_config.enabled and payload_size_estimate_bytes > ws_payload_budget_bytes:
+        if runtime_config.enabled and bypass_decision.oversized_payload:
             logger.info(
                 "stream_responses bypassing http bridge for large payload size=%s budget=%s request_id=%s",
-                payload_size_estimate_bytes,
-                ws_payload_budget_bytes,
+                bypass_decision.payload_size_estimate_bytes,
+                bypass_decision.ws_payload_budget_bytes,
                 request_id,
             )
             runtime_config = dataclasses.replace(runtime_config, enabled=False)
-        image_request = _responses_request_contains_input_image(payload)
-        image_generation_request = _responses_request_uses_image_generation(payload)
+        image_request = bypass_decision.image_request
+        image_generation_request = bypass_decision.image_generation_request
         force_upstream_stream_transport = "http" if image_request else None
         if runtime_config.enabled and (image_request or image_generation_request):
             logger.info(
@@ -1007,6 +1019,23 @@ class _HTTPBridgeStreamingMixin:
                         self,
                         request_scope_id=request_scope_id,
                     )
+
+    async def _lookup_hard_turn_state_sticky_owner(self: Any, turn_state: str) -> str | None:
+        if not turn_state or self._repo_factory is None:
+            return None
+        try:
+            async with self._repo_factory() as repos:
+                sticky_sessions = getattr(repos, "sticky_sessions", None)
+                if sticky_sessions is None:
+                    return None
+                owner = await sticky_sessions.get_account_id(
+                    turn_state,
+                    kind=StickySessionKind.CODEX_SESSION,
+                )
+                return owner if isinstance(owner, str) else None
+        except Exception:
+            logger.debug("Failed to look up sticky owner for turn_state", exc_info=True)
+            return None
 
     async def _stream_via_http_bridge(
         self: Any,
@@ -1261,6 +1290,34 @@ class _HTTPBridgeStreamingMixin:
                         exc_info=True,
                     )
                 durable_lookup = None
+        allow_session_header_fallback = True
+        if (
+            durable_lookup is not None
+            and not forwarded_request
+            and payload.previous_response_id is None
+            and not payload.conversation
+            and durable_lookup.account_id is not None
+            and _durable_lookup_matched_only_session_header(
+                durable_lookup,
+                incoming_turn_state=incoming_turn_state_header,
+            )
+        ):
+            assert incoming_turn_state_header is not None
+            sticky_turn_state_owner = await self._lookup_hard_turn_state_sticky_owner(incoming_turn_state_header)
+            if sticky_turn_state_owner is not None and sticky_turn_state_owner != durable_lookup.account_id:
+                _log_http_bridge_event(
+                    "session_header_fallback_superseded",
+                    bridge_session_key,
+                    account_id=durable_lookup.account_id,
+                    model=payload.model,
+                    detail=f"turn_state_owner={_hash_identifier(sticky_turn_state_owner)}",
+                    cache_key_family=bridge_session_key.affinity_kind,
+                    model_class=_extract_model_class(payload.model) if payload.model else None,
+                    owner_check_applied=False,
+                )
+                durable_lookup = None
+                session_header_fallback_key = None
+                allow_session_header_fallback = False
         if durable_lookup is not None and durable_lookup.latest_response_id is not None:
             current_instance = _service_get_settings().http_responses_session_bridge_instance_id
             current_process_epoch = http_bridge_owner_process_epoch()
@@ -1460,18 +1517,31 @@ class _HTTPBridgeStreamingMixin:
             if durable_lookup is not None and not _http_bridge_models_compatible(durable_lookup.model, payload.model)
             else None
         )
-        durable_model_transition_requires_owner = durable_model_transition_lookup is not None and (
-            payload.previous_response_id is not None
-            or bridge_session_key.strength == "hard"
-            or (
-                bridge_session_key.affinity_kind == "prompt_cache"
-                and _http_bridge_request_stage(
-                    headers=headers,
-                    payload=payload,
-                    durable_lookup=durable_model_transition_lookup,
+        durable_model_transition_session_header_only_for_distinct_turn = (
+            durable_model_transition_lookup is not None
+            and payload.previous_response_id is None
+            and not payload.conversation
+            and _durable_lookup_matched_only_session_header(
+                durable_model_transition_lookup,
+                incoming_turn_state=incoming_turn_state_header,
+            )
+        )
+        durable_model_transition_requires_owner = (
+            durable_model_transition_lookup is not None
+            and not durable_model_transition_session_header_only_for_distinct_turn
+            and (
+                payload.previous_response_id is not None
+                or bridge_session_key.strength == "hard"
+                or (
+                    bridge_session_key.affinity_kind == "prompt_cache"
+                    and _http_bridge_request_stage(
+                        headers=headers,
+                        payload=payload,
+                        durable_lookup=durable_model_transition_lookup,
+                    )
+                    == "follow_up"
+                    and durable_model_transition_lookup.latest_turn_state is not None
                 )
-                == "follow_up"
-                and durable_model_transition_lookup.latest_turn_state is not None
             )
         )
         if durable_model_transition_lookup is not None:
@@ -1485,6 +1555,9 @@ class _HTTPBridgeStreamingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=durable_model_transition_requires_owner,
             )
+            if durable_model_transition_session_header_only_for_distinct_turn:
+                session_header_fallback_key = None
+                allow_session_header_fallback = False
             if is_http_bridge_account_neutral_replay(
                 kind=durable_model_transition_lookup.canonical_kind,
                 key=durable_model_transition_lookup.canonical_key,
@@ -1990,6 +2063,7 @@ class _HTTPBridgeStreamingMixin:
                     request_usage_budget=request_state.request_usage_budget,
                     request_deadline=request_deadline,
                     session_header_fallback_key=session_header_fallback_key,
+                    allow_session_header_fallback=allow_session_header_fallback,
                     exclude_account_ids=fresh_replay_excluded_account_ids or None,
                     deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
                     defer_account_health_writes=request_state.api_key_reservation is not None,
@@ -2308,6 +2382,7 @@ class _HTTPBridgeStreamingMixin:
                             preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
                             request_usage_budget=request_state.request_usage_budget,
                             session_header_fallback_key=session_header_fallback_key,
+                            allow_session_header_fallback=allow_session_header_fallback,
                             request_deadline=request_deadline,
                             exclude_account_ids=request_state.excluded_account_ids or None,
                             deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
@@ -2912,6 +2987,7 @@ class _HTTPBridgeStreamingMixin:
                             request_usage_budget=request_state.request_usage_budget,
                             request_deadline=request_deadline,
                             session_header_fallback_key=session_header_fallback_key,
+                            allow_session_header_fallback=allow_session_header_fallback,
                             exclude_account_ids=request_state.excluded_account_ids or None,
                             deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
                             defer_account_health_writes=request_state.api_key_reservation is not None,
@@ -3343,6 +3419,7 @@ class _HTTPBridgeStreamingMixin:
                         forwarded_request=False,
                         allow_previous_response_recovery_rebind=allow_previous_response_recovery_rebind,
                         session_header_fallback_key=session_header_fallback_key,
+                        allow_session_header_fallback=allow_session_header_fallback,
                         durable_lookup=durable_lookup,
                         request_stage=retry_request_stage,
                         preferred_account_id=retry_preferred_account_id,

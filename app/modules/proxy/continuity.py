@@ -51,6 +51,14 @@ def without_http_bridge_session_affinity_headers(headers: Mapping[str, str]) -> 
     }
 
 
+def http_bridge_models_compatible(existing_model: str | None, request_model: str | None) -> bool:
+    """Never reuse a bridge across two explicitly different model slugs."""
+
+    if existing_model is None or request_model is None:
+        return True
+    return existing_model.strip().lower() == request_model.strip().lower()
+
+
 def resolve_required_account_id(*owners: tuple[str, str | None]) -> str | None:
     """Return one proven owner or fail closed when hard sources disagree."""
     resolved = [(source, account_id) for source, account_id in owners if account_id is not None]

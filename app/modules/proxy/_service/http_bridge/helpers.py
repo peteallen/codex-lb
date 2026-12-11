@@ -88,6 +88,10 @@ from app.modules.proxy._service.compact import (
     _sticky_key_from_compact_payload as _sticky_key_from_compact_payload,
 )
 from app.modules.proxy._service.http_bridge.protocol import _HTTPBridgeServiceProtocol
+from app.modules.proxy._service.http_bridge.service_stubs import (
+    _responses_request_contains_input_image,
+    _responses_request_uses_image_generation,
+)
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
 )
@@ -171,6 +175,7 @@ from app.modules.proxy.affinity import (
     _sticky_key_from_turn_state_header,
 )
 from app.modules.proxy.continuity import (
+    http_bridge_models_compatible,
     is_http_bridge_account_neutral_replay,
     make_http_bridge_account_neutral_replay_key,
 )
@@ -914,9 +919,7 @@ async def _close_http_bridge_session_bounded(
 def _http_bridge_models_compatible(existing_model: str | None, request_model: str | None) -> bool:
     """Never reuse a bridge across two explicitly different model slugs."""
 
-    if existing_model is None or request_model is None:
-        return True
-    return existing_model.strip().lower() == request_model.strip().lower()
+    return http_bridge_models_compatible(existing_model, request_model)
 
 
 def _http_bridge_compatible(
@@ -2545,6 +2548,55 @@ async def _http_bridge_owner_instance(
     return select_node(hash_input, ring)
 
 
+@dataclass(frozen=True, slots=True)
+class _HTTPBridgeBypassDecision:
+    payload_size_estimate_bytes: int | None
+    ws_payload_budget_bytes: int
+    oversized_payload: bool
+    image_request: bool
+    image_generation_request: bool
+
+    @property
+    def should_bypass(self) -> bool:
+        return self.oversized_payload or self.image_request or self.image_generation_request
+
+
+def _evaluate_http_bridge_bypass(
+    payload: ResponsesRequest,
+    settings: Settings | object,
+    *,
+    measure_payload_size_for_images: bool = False,
+) -> _HTTPBridgeBypassDecision:
+    image_request = _responses_request_contains_input_image(payload)
+    image_generation_request = _responses_request_uses_image_generation(payload)
+    ws_payload_budget_bytes = _ws_transport_payload_budget_bytes(settings)
+    if (image_request or image_generation_request) and not measure_payload_size_for_images:
+        return _HTTPBridgeBypassDecision(
+            payload_size_estimate_bytes=None,
+            ws_payload_budget_bytes=ws_payload_budget_bytes,
+            oversized_payload=False,
+            image_request=image_request,
+            image_generation_request=image_generation_request,
+        )
+    payload_size_estimate_bytes = len(
+        json.dumps(payload.to_payload(), ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    )
+    return _HTTPBridgeBypassDecision(
+        payload_size_estimate_bytes=payload_size_estimate_bytes,
+        ws_payload_budget_bytes=ws_payload_budget_bytes,
+        oversized_payload=payload_size_estimate_bytes > ws_payload_budget_bytes,
+        image_request=image_request,
+        image_generation_request=image_generation_request,
+    )
+
+
+def _http_bridge_payload_bypasses_bridge(
+    payload: ResponsesRequest,
+    settings: Settings | object,
+) -> bool:
+    return _evaluate_http_bridge_bypass(payload, settings).should_bypass
+
+
 def _http_bridge_runtime_config(
     dashboard_settings: DashboardSettings,
     app_settings: Settings,
@@ -2734,6 +2786,8 @@ for _helper_name in (
     "_normalized_http_bridge_instance_ring",
     "_active_http_bridge_instance_ring",
     "_http_bridge_owner_instance",
+    "_evaluate_http_bridge_bypass",
+    "_http_bridge_payload_bypasses_bridge",
     "_http_bridge_runtime_config",
     "_http_bridge_owner_check_required",
     "_http_bridge_key_strength",

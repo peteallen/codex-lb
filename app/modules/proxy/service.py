@@ -161,6 +161,9 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _effective_http_bridge_idle_ttl_seconds as _effective_http_bridge_idle_ttl_seconds,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
+    _evaluate_http_bridge_bypass as _evaluate_http_bridge_bypass,
+)
+from app.modules.proxy._service.http_bridge.helpers import (
     _forwarded_http_bridge_session_key as _forwarded_http_bridge_session_key,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
@@ -214,6 +217,9 @@ from app.modules.proxy._service.http_bridge.helpers import (
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_owner_lookup_unavailable_error_envelope as _http_bridge_owner_lookup_unavailable_error_envelope,
+)
+from app.modules.proxy._service.http_bridge.helpers import (
+    _http_bridge_payload_bypasses_bridge as _http_bridge_payload_bypasses_bridge,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_payload_looks_like_full_resend as _http_bridge_payload_looks_like_full_resend,

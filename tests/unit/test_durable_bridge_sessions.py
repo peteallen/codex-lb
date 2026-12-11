@@ -3087,3 +3087,205 @@ def test_lease_is_active_accepts_timestamptz_aware_expiry():
     # Existing naive-vs-naive behaviour is unchanged.
     assert _lookup_with_lease(naive_now + timedelta(minutes=5)).lease_is_active(now=naive_now) is True
     assert _lookup_with_lease(None).lease_is_active(now=naive_now) is False
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_lookup_records_matched_alias_kinds(
+    coordinator: DurableBridgeSessionCoordinator,
+) -> None:
+    claimed = await coordinator.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value="sid-alias-provenance",
+        api_key_id="key-provenance",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state=None,
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    await coordinator.register_session_header(
+        session_id=claimed.session_id,
+        api_key_id="key-provenance",
+        session_header="sid-alias-provenance",
+    )
+    await coordinator.register_turn_state(
+        session_id=claimed.session_id,
+        api_key_id="key-provenance",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        turn_state="http_turn_provenance",
+        lease_ttl_seconds=120.0,
+    )
+
+    by_session_only = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_unknown",
+        api_key_id="key-provenance",
+        turn_state="http_turn_unknown",
+        session_header="sid-alias-provenance",
+        previous_response_id=None,
+    )
+    assert by_session_only is not None
+    assert by_session_only.matched_alias_kinds == ("session_header",)
+
+    by_turn_and_session = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_provenance",
+        api_key_id="key-provenance",
+        turn_state="http_turn_provenance",
+        session_header="sid-alias-provenance",
+        previous_response_id=None,
+    )
+    assert by_turn_and_session is not None
+    assert by_turn_and_session.matched_alias_kinds == ("turn_state", "session_header")
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_owned_turn_state_lane_supersedes_closed_or_incompatible_model_session_header(
+    coordinator: DurableBridgeSessionCoordinator,
+) -> None:
+    session_a = await coordinator.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value="sid-shared-cross-model",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-a",
+        model="gpt-5.6-luna",
+        service_tier=None,
+        latest_turn_state="http_turn_luna",
+        latest_response_id="resp_luna",
+        allow_takeover=True,
+    )
+    await coordinator.register_session_header(
+        session_id=session_a.session_id,
+        api_key_id="key-1",
+        session_header="sid-shared-cross-model",
+    )
+
+    turn_b = await coordinator.claim_live_session(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_astra",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-b",
+        model="gpt-6.3-astra",
+        service_tier=None,
+        latest_turn_state="http_turn_astra",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    await coordinator.register_turn_state(
+        session_id=turn_b.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=turn_b.owner_epoch,
+        turn_state="http_turn_astra",
+        lease_ttl_seconds=120.0,
+    )
+
+    # Even while session_a is active, an explicitly incompatible model on the
+    # shared session_header alias is superseded by the owned turn_state_header lane.
+    resolved_cross_model = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_astra",
+        api_key_id="key-1",
+        turn_state="http_turn_astra",
+        session_header="sid-shared-cross-model",
+        previous_response_id=None,
+    )
+    assert resolved_cross_model is not None
+    assert resolved_cross_model.session_id == turn_b.session_id
+    assert resolved_cross_model.account_id == "acc-b"
+    assert resolved_cross_model.matched_alias_kinds == ("turn_state",)
+
+    # Same-model active session_header vs owned turn_state_header still fails closed.
+    active_same_model = await coordinator.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value="sid-shared-same-model",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-a",
+        model="gpt-6.3-astra",
+        service_tier=None,
+        latest_turn_state="http_turn_old",
+        latest_response_id="resp_old",
+        allow_takeover=True,
+    )
+    await coordinator.register_session_header(
+        session_id=active_same_model.session_id,
+        api_key_id="key-1",
+        session_header="sid-shared-same-model",
+    )
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await coordinator.lookup_request_targets(
+            session_key_kind="turn_state_header",
+            session_key_value="http_turn_astra",
+            api_key_id="key-1",
+            turn_state="http_turn_astra",
+            session_header="sid-shared-same-model",
+            previous_response_id=None,
+        )
+    assert exc_info.value.payload["error"]["code"] == "continuity_owner_conflict"
+
+    # Once the same-model session_header row is closed, the owned turn_state_header lane supersedes it.
+    await coordinator.release_live_session(
+        session_id=active_same_model.session_id,
+        instance_id="instance-a",
+        owner_epoch=active_same_model.owner_epoch,
+        draining=False,
+    )
+    resolved_after_close = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_astra",
+        api_key_id="key-1",
+        turn_state="http_turn_astra",
+        session_header="sid-shared-same-model",
+        previous_response_id=None,
+    )
+    assert resolved_after_close is not None
+    assert resolved_after_close.session_id == turn_b.session_id
+    assert resolved_after_close.account_id == "acc-b"
+
+    # Ownerless turn_state_header row must never supersede an owned closed session_header row.
+    ownerless_turn = await coordinator.claim_live_session(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_ownerless_lane",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id=None,
+        model="gpt-6.3-astra",
+        service_tier=None,
+        latest_turn_state="http_turn_ownerless_lane",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    await coordinator.register_turn_state(
+        session_id=ownerless_turn.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=ownerless_turn.owner_epoch,
+        turn_state="http_turn_ownerless_lane",
+        lease_ttl_seconds=120.0,
+    )
+    with pytest.raises(ProxyResponseError) as ownerless_exc:
+        await coordinator.lookup_request_targets(
+            session_key_kind="turn_state_header",
+            session_key_value="http_turn_ownerless_lane",
+            api_key_id="key-1",
+            turn_state="http_turn_ownerless_lane",
+            session_header="sid-shared-same-model",
+            previous_response_id=None,
+        )
+    assert ownerless_exc.value.payload["error"]["code"] == "continuity_owner_conflict"

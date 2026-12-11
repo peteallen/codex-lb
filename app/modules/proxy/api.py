@@ -4942,7 +4942,13 @@ async def _stream_responses(
         if include_rate_limit_headers
         else {}
     )
-    bridge_active = prefer_http_bridge and proxy_service_module.get_settings().http_responses_session_bridge_enabled
+    app_settings = proxy_service_module.get_settings()
+    bridge_active = (
+        prefer_http_bridge
+        and compact_payload is None
+        and app_settings.http_responses_session_bridge_enabled
+        and not proxy_service_module._http_bridge_payload_bypasses_bridge(payload, app_settings)
+    )
     effective_headers = forwarded_headers or request.headers
     client_ip = forwarded_client_ip if forwarded_request else resolve_request_client_host(request)
     downstream_turn_state = (
@@ -5148,7 +5154,12 @@ async def _collect_responses(
     )
 
     rate_limit_headers = await _rate_limit_headers_with_reservation_cleanup(context, api_key, reservation)
-    bridge_active = prefer_http_bridge and proxy_service_module.get_settings().http_responses_session_bridge_enabled
+    app_settings = proxy_service_module.get_settings()
+    bridge_active = (
+        prefer_http_bridge
+        and app_settings.http_responses_session_bridge_enabled
+        and not proxy_service_module._http_bridge_payload_bypasses_bridge(payload, app_settings)
+    )
     downstream_turn_state = (
         proxy_affinity_module.ensure_http_downstream_turn_state(request.headers) if bridge_active else None
     )

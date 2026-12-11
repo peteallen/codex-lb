@@ -25470,3 +25470,244 @@ async def test_discard_rejected_injected_anchor_clears_durable_anchor_and_quaran
     else:
         durable_bridge.clear_live_session_response_anchor.assert_not_awaited()
         assert "event=durable_anchor_invalidated" not in caplog.text
+
+
+def test_http_bridge_payload_bypasses_bridge_classifies_image_generation_and_oversized() -> None:
+    settings = _make_app_settings()
+    settings.max_sse_event_bytes = 256
+
+    text_payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": "ok"}
+    )
+    assert http_bridge_helpers_module._http_bridge_payload_bypasses_bridge(text_payload, settings) is False
+
+    image_payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": [{"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}],
+        }
+    )
+    image_decision = http_bridge_helpers_module._evaluate_http_bridge_bypass(image_payload, settings)
+    assert image_decision.should_bypass is True
+    assert image_decision.image_request is True
+    assert image_decision.payload_size_estimate_bytes is None
+
+    image_gen_payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "draw",
+            "input": "draw",
+            "tools": [{"type": "image_generation"}],
+        }
+    )
+    assert http_bridge_helpers_module._http_bridge_payload_bypasses_bridge(image_gen_payload, settings) is True
+
+    oversized_payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": "x" * (proxy_service._ws_transport_payload_budget_bytes(settings) + 64),
+        }
+    )
+    oversized_decision = http_bridge_helpers_module._evaluate_http_bridge_bypass(oversized_payload, settings)
+    assert oversized_decision.should_bypass is True
+    assert oversized_decision.oversized_payload is True
+
+
+@pytest.mark.asyncio
+async def test_durable_model_transition_session_header_only_isolates_distinct_unanchored_turn_state(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-6.3-astra",
+            "instructions": "hi",
+            "input": [{"role": "user", "content": "continue after compaction"}],
+            "prompt_cache_key": "shared-codex-session",
+        }
+    )
+    durable_lookup = proxy_service.DurableBridgeLookup(
+        session_id="durable-luna-row",
+        canonical_kind="session_header",
+        canonical_key="hashed-shared-session",
+        api_key_scope="__anonymous__",
+        account_id="acc-a",
+        owner_instance_id=None,
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=60),
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state="http_turn_luna",
+        latest_response_id="resp_luna",
+        model="gpt-5.6-luna",
+        matched_alias_kinds=("session_header",),
+    )
+    captured_keys: list[proxy_service._HTTPBridgeSessionKey] = []
+    captured_kwargs: list[dict[str, Any]] = []
+
+    async def fake_get_or_create(
+        key: proxy_service._HTTPBridgeSessionKey,
+        **kwargs: Any,
+    ) -> proxy_service._HTTPBridgeSession:
+        captured_keys.append(key)
+        captured_kwargs.append(kwargs)
+        session = _make_bridge_session(key=key)
+        session.account = cast(Any, SimpleNamespace(id="acc-b", status=AccountStatus.ACTIVE))
+        session.request_model = payload.model
+        return session
+
+    async def fake_stream_events(_session: proxy_service._HTTPBridgeSession, **_kwargs: Any):
+        yield 'data: {"type":"response.completed"}\n\n'
+
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", fake_get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events)
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    chunks = [
+        chunk
+        async for chunk in service._stream_via_http_bridge(
+            payload,
+            headers={
+                "session_id": "shared-codex-session",
+                "x-codex-turn-state": "http_turn_astra_split",
+            },
+            codex_session_affinity=True,
+            propagate_http_errors=True,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=1800.0,
+            max_sessions=8,
+            queue_limit=4,
+        )
+    ]
+
+    assert chunks == ['data: {"type":"response.completed"}\n\n']
+    assert len(captured_keys) == 1
+    assert captured_keys[0].affinity_kind == "turn_state_header"
+    assert captured_keys[0].affinity_key == "http_turn_astra_split"
+    assert captured_kwargs[0]["preferred_account_id"] is None
+    assert captured_kwargs[0]["preferred_account_has_continuity_provenance"] is False
+    assert captured_kwargs[0]["session_header_fallback_key"] is None
+    assert captured_kwargs[0]["allow_session_header_fallback"] is False
+    assert "event=model_transition_isolated" in caplog.text
+    assert "owner_check_applied=False" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_durable_model_transition_with_previous_response_id_still_enforces_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-6.3-astra",
+            "instructions": "hi",
+            "input": [{"role": "user", "content": "anchored follow-up"}],
+            "previous_response_id": "resp_luna",
+        }
+    )
+    durable_lookup = proxy_service.DurableBridgeLookup(
+        session_id="durable-luna-row",
+        canonical_kind="session_header",
+        canonical_key="hashed-shared-session",
+        api_key_scope="__anonymous__",
+        account_id="acc-a",
+        owner_instance_id=None,
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=60),
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state="http_turn_luna",
+        latest_response_id="resp_luna",
+        model="gpt-5.6-luna",
+        matched_alias_kinds=("session_header",),
+    )
+    captured_kwargs: list[dict[str, Any]] = []
+
+    async def fake_get_or_create(
+        key: proxy_service._HTTPBridgeSessionKey,
+        **kwargs: Any,
+    ) -> proxy_service._HTTPBridgeSession:
+        captured_kwargs.append(kwargs)
+        session = _make_bridge_session(key=key)
+        session.account = cast(Any, SimpleNamespace(id="acc-a", status=AccountStatus.ACTIVE))
+        session.request_model = payload.model
+        return session
+
+    async def fake_stream_events(_session: proxy_service._HTTPBridgeSession, **_kwargs: Any):
+        yield 'data: {"type":"response.completed"}\n\n'
+
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_http_bridge_local_owner_account_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", fake_get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events)
+
+    chunks = [
+        chunk
+        async for chunk in service._stream_via_http_bridge(
+            payload,
+            headers={
+                "session_id": "shared-codex-session",
+                "x-codex-turn-state": "http_turn_astra_anchored",
+            },
+            codex_session_affinity=True,
+            propagate_http_errors=True,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=1800.0,
+            max_sessions=8,
+            queue_limit=4,
+        )
+    ]
+
+    assert chunks == ['data: {"type":"response.completed"}\n\n']
+    assert captured_kwargs[0]["preferred_account_id"] == "acc-a"
+    assert captured_kwargs[0]["preferred_account_has_continuity_provenance"] is True
+    assert captured_kwargs[0]["allow_session_header_fallback"] is True

@@ -12,7 +12,10 @@ from app.core.errors import openai_error
 from app.core.utils.time import to_utc_naive
 from app.db.models import HttpBridgeSessionState
 from app.db.session import close_session
-from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
+from app.modules.proxy.continuity import (
+    http_bridge_models_compatible,
+    is_http_bridge_account_neutral_replay,
+)
 from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
     DurableBridgeAliasRegistrationReceipt,
@@ -46,6 +49,7 @@ class DurableBridgeLookup:
     model: str | None = None
     latest_pending_tool_calls: dict[str, str] | None = None
     owner_process_epoch: str | None = None
+    matched_alias_kinds: tuple[str, ...] = ()
 
     def lease_is_active(self, *, now: datetime) -> bool:
         if self.owner_instance_id is None:
@@ -122,7 +126,10 @@ class DurableBridgeSessionCoordinator:
                     # during a handoff. Preserve an explicitly requested
                     # response anchor; otherwise prefer the newest persisted
                     # response anchor rather than alias-resolution order.
-                    return _to_lookup(account_snapshot)
+                    return _to_lookup(
+                        account_snapshot,
+                        matched_alias_kinds=tuple(alias_kind for alias_kind, _ in resolved_aliases),
+                    )
                 specific_aliases = [
                     (alias_kind, snapshot)
                     for alias_kind, snapshot in resolved_aliases
@@ -137,11 +144,40 @@ class DurableBridgeSessionCoordinator:
                         for alias_kind, snapshot in resolved_aliases
                         if (snapshot.id, snapshot.account_id) != specific_identity
                     }
-                    if is_http_bridge_account_neutral_replay(
-                        kind=specific_snapshot.session_key_kind,
-                        key=specific_snapshot.session_key_value,
-                    ) and conflicting_alias_kinds == {_DURABLE_SESSION_HEADER_ALIAS}:
-                        return _to_lookup(specific_snapshot)
+                    conflicting_session_snapshots = [
+                        snapshot
+                        for alias_kind, snapshot in resolved_aliases
+                        if alias_kind == _DURABLE_SESSION_HEADER_ALIAS
+                        and (snapshot.id, snapshot.account_id) != specific_identity
+                    ]
+                    turn_state_lane_supersedes_session_header = (
+                        specific_snapshot.session_key_kind == "turn_state_header"
+                        and specific_snapshot.account_id is not None
+                        and bool(conflicting_session_snapshots)
+                        and all(
+                            session_snapshot.state == HttpBridgeSessionState.CLOSED
+                            or (
+                                session_snapshot.model is not None
+                                and specific_snapshot.model is not None
+                                and not http_bridge_models_compatible(
+                                    session_snapshot.model,
+                                    specific_snapshot.model,
+                                )
+                            )
+                            for session_snapshot in conflicting_session_snapshots
+                        )
+                    )
+                    if conflicting_alias_kinds == {_DURABLE_SESSION_HEADER_ALIAS} and (
+                        is_http_bridge_account_neutral_replay(
+                            kind=specific_snapshot.session_key_kind,
+                            key=specific_snapshot.session_key_value,
+                        )
+                        or turn_state_lane_supersedes_session_header
+                    ):
+                        return _to_lookup(
+                            specific_snapshot,
+                            matched_alias_kinds=tuple(alias_kind for alias_kind, _ in specific_aliases),
+                        )
                 # Turn-state/response/session aliases are independent hard
                 # evidence. Returning the first match would silently discard a
                 # conflicting durable owner based on source ordering.
@@ -154,26 +190,39 @@ class DurableBridgeSessionCoordinator:
                     ),
                 )
             if resolved_aliases:
-                return _to_lookup(resolved_aliases[0][1])
+                return _to_lookup(
+                    resolved_aliases[0][1],
+                    matched_alias_kinds=tuple(alias_kind for alias_kind, _ in resolved_aliases),
+                )
+            fallback_matched_kind: str | None = None
             snapshot = await repository.get_session(
                 session_key_kind=session_key_kind,
                 session_key_value=session_key_value,
                 api_key_scope=api_key_scope,
             )
+            if snapshot is not None:
+                fallback_matched_kind = session_key_kind
             if snapshot is None:
                 if turn_state is not None:
                     snapshot = await repository.find_session_by_latest_turn_state(
                         turn_state=turn_state,
                         api_key_scope=api_key_scope,
                     )
+                    if snapshot is not None:
+                        fallback_matched_kind = _DURABLE_TURN_STATE_ALIAS
                 if snapshot is None and previous_response_id is not None:
                     snapshot = await repository.find_session_by_latest_response_id(
                         response_id=previous_response_id,
                         api_key_scope=api_key_scope,
                     )
+                    if snapshot is not None:
+                        fallback_matched_kind = _DURABLE_PREVIOUS_RESPONSE_ALIAS
             if snapshot is None:
                 return None
-            return _to_lookup(snapshot)
+            return _to_lookup(
+                snapshot,
+                matched_alias_kinds=(fallback_matched_kind,) if fallback_matched_kind is not None else (),
+            )
 
     async def lookup_turn_state_target(
         self,
@@ -615,7 +664,11 @@ class DurableBridgeSessionCoordinator:
             await close_session(session)
 
 
-def _to_lookup(snapshot: DurableBridgeSessionSnapshot) -> DurableBridgeLookup:
+def _to_lookup(
+    snapshot: DurableBridgeSessionSnapshot,
+    *,
+    matched_alias_kinds: tuple[str, ...] = (),
+) -> DurableBridgeLookup:
     return DurableBridgeLookup(
         session_id=snapshot.id,
         canonical_kind=snapshot.session_key_kind,
@@ -633,4 +686,5 @@ def _to_lookup(snapshot: DurableBridgeSessionSnapshot) -> DurableBridgeLookup:
         latest_input_full_fingerprint=snapshot.latest_input_full_fingerprint,
         model=snapshot.model,
         latest_pending_tool_calls=snapshot.latest_pending_tool_calls,
+        matched_alias_kinds=matched_alias_kinds,
     )

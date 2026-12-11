@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import time
 from collections import deque
@@ -31,7 +32,15 @@ from app.core.utils.request_id import (
     set_request_scope_id,
 )
 from app.core.utils.time import utcnow
-from app.db.models import Account, AccountStatus, DashboardSettings, HttpBridgeSessionState, RequestLog
+from app.db.models import (
+    Account,
+    AccountStatus,
+    DashboardSettings,
+    HttpBridgeSessionState,
+    RequestLog,
+    StickySession,
+    StickySessionKind,
+)
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy._service import support as proxy_support
@@ -15605,3 +15614,491 @@ async def test_v1_responses_http_bridge_rejected_injected_anchor_quarantine_bloc
     assert fresh_payload["input"] == full_resend
     # The completed response on the fresh connection clears the quarantine.
     assert not _active_http_bridge_quarantine_entries(service)
+
+
+@pytest.mark.asyncio
+async def test_backend_responses_image_bypass_omits_synthetic_turn_state_and_stays_on_session_account(
+    async_client, monkeypatch
+):
+    """Bypassing the HTTP bridge for input_image must not emit a synthetic
+    unbound x-codex-turn-state header that would split the next step onto a
+    different account."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_a_id = await _import_account(
+        async_client,
+        "acc_img_bypass_turn_a",
+        "img-bypass-turn-a@example.com",
+    )
+    account_b_id = await _import_account(
+        async_client,
+        "acc_img_bypass_turn_b",
+        "img-bypass-turn-b@example.com",
+    )
+    account_a = await _get_account(account_a_id)
+    account_b = await _get_account(account_b_id)
+    assert account_a.chatgpt_account_id is not None
+    assert account_b.chatgpt_account_id is not None
+
+    session_id = "sid-image-bypass-continuity"
+    # Pin session_id to Account A in sticky_sessions using the soft session_header key.
+    async with SessionLocal() as session:
+        repo = StickySessionsRepository(session)
+        await repo.upsert(
+            _codex_session_selection_key(session_id),
+            account_a.id,
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+    routed_accounts: list[str] = []
+
+    async def fake_legacy_stream(
+        payload,
+        headers,
+        access_token,
+        account_id,
+        base_url=None,
+        raise_for_status=False,
+        **_kw,
+    ):
+        del payload, headers, access_token, base_url, raise_for_status, _kw
+        routed_accounts.append(account_id)
+        yield (
+            f'data: {{"type":"response.completed","response":{{"id":"resp_img_{len(routed_accounts)}",'
+            '"object":"response","status":"completed",'
+            '"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,'
+            '"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}}\n\n'
+        )
+
+    async def fail_connect(*_args, **_kwargs):
+        raise AssertionError("image-capable request must bypass the HTTP bridge websocket")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_legacy_stream)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fail_connect)
+
+    image_body = {
+        "model": "gpt-5.1",
+        "instructions": "describe",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "what is this"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+                ],
+            }
+        ],
+        "stream": True,
+    }
+    events_1, headers_1 = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body=image_body,
+        headers={"session_id": session_id},
+    )
+    assert events_1[-1]["type"] == "response.completed"
+    assert "x-codex-turn-state" not in {k.lower() for k in headers_1}
+
+    events_2, headers_2 = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body=image_body,
+        headers={"session_id": session_id},
+    )
+    assert events_2[-1]["type"] == "response.completed"
+    assert "x-codex-turn-state" not in {k.lower() for k in headers_2}
+    assert routed_accounts == [account_a.chatgpt_account_id, account_a.chatgpt_account_id]
+
+    async with SessionLocal() as session:
+        rows = (await session.execute(select(StickySession.key))).scalars().all()
+    assert not any(key.startswith("http_turn_") for key in rows)
+
+
+@pytest.mark.asyncio
+async def test_responses_bridge_bypasses_omit_synthetic_turn_state_for_non_streaming_oversized_and_compact(
+    async_client, monkeypatch
+):
+    """Non-streaming image requests, oversized streaming requests, and inline
+    compaction triggers all bypass the HTTP bridge and must omit synthetic
+    x-codex-turn-state headers."""
+    app_settings = _make_app_settings(enabled=True)
+    app_settings.max_sse_event_bytes = 512
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=app_settings,
+        dashboard_settings=_make_dashboard_settings(),
+    )
+    await _import_account(
+        async_client,
+        "acc_bypass_headers_check",
+        "bypass-headers-check@example.com",
+    )
+
+    async def fake_legacy_stream(*_args, **_kwargs):
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_bypass_ok",'
+            '"object":"response","status":"completed",'
+            '"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6,'
+            '"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}}\n\n'
+        )
+
+    async def fake_compact(*_args, **_kwargs):
+        from app.core.openai.models import CompactResponsePayload
+
+        return CompactResponsePayload.model_validate(
+            {
+                "object": "response.compaction",
+                "compaction_summary": {
+                    "encrypted_content": "ENCRYPTED_SUMMARY",
+                    "summary_text": "summary",
+                },
+            }
+        )
+
+    async def fail_connect(*_args, **_kwargs):
+        raise AssertionError("bypassed request must not open bridge websocket")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_legacy_stream)
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fail_connect)
+
+    # 1. Non-streaming /v1/responses with input_image
+    non_streaming = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.1",
+            "instructions": "describe",
+            "input": [{"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}],
+        },
+    )
+    assert non_streaming.status_code == 200, non_streaming.text
+    assert "x-codex-turn-state" not in non_streaming.headers
+
+    # 2. Oversized streaming /backend-api/codex/responses
+    oversized_text = "x" * (proxy_module._ws_transport_payload_budget_bytes(app_settings) + 128)
+    oversized_events, oversized_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.1", "instructions": "hi", "input": oversized_text, "stream": True},
+    )
+    assert oversized_events[-1]["type"] == "response.completed"
+    assert "x-codex-turn-state" not in {k.lower() for k in oversized_headers}
+
+    # 3. Inline compaction trigger on /backend-api/codex/responses
+    compact_events, compact_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "compact",
+            "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
+            "stream": True,
+        },
+        headers={"session_id": "sid-inline-compact-bypass"},
+    )
+    assert compact_events[-1]["type"] == "response.completed"
+    assert "x-codex-turn-state" not in {k.lower() for k in compact_headers}
+
+
+@pytest.mark.asyncio
+async def test_backend_responses_post_compaction_turn_state_recovers_despite_closed_cross_model_session_header(
+    async_client, app_instance, monkeypatch
+):
+    """End-to-end reproduction of the 2026-12-11 post-compaction conflict:
+    a closed cross-model (gpt-5.6-luna) session_header durable row on Account A
+    must not conflict with a hard x-codex-turn-state sticky owner on Account B
+    on either the first bridged request or subsequent follow-ups."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_a_id = await _import_account(
+        async_client,
+        "acc_post_compact_a",
+        "post-compact-a@example.com",
+    )
+    account_b_id = await _import_account(
+        async_client,
+        "acc_post_compact_b",
+        "post-compact-b@example.com",
+    )
+    account_a = await _get_account(account_a_id)
+    account_b = await _get_account(account_b_id)
+    assert account_b.chatgpt_account_id is not None
+
+    session_id = "01a2668e-9ba1-7970-becc-80257b7d1063"
+    turn_state = "http_turn_bdc18883f4ab498b8930a342d5219a33"
+    scoped_session_header = hashlib.sha256(f"{session_id}\0{session_id}".encode()).hexdigest()
+
+    service = get_proxy_service_for_app(app_instance)
+    closed_row = await service._durable_bridge.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value=scoped_session_header,
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_process_epoch="old-process",
+        lease_ttl_seconds=120.0,
+        account_id=account_a.id,
+        model="gpt-5.6-luna",
+        service_tier=None,
+        latest_turn_state="http_turn_563d0a37b4214c299385c012a12f3b68",
+        latest_response_id="resp_luna_closed",
+        allow_takeover=True,
+    )
+    await service._durable_bridge.register_session_header(
+        session_id=closed_row.session_id,
+        api_key_id=None,
+        session_header=scoped_session_header,
+    )
+    await service._durable_bridge.release_live_session(
+        session_id=closed_row.session_id,
+        instance_id="instance-a",
+        owner_epoch=closed_row.owner_epoch,
+        draining=False,
+    )
+
+    async with SessionLocal() as session:
+        await StickySessionsRepository(session).upsert(
+            turn_state,
+            account_b.id,
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+    connected_accounts: list[str] = []
+    upstream = _FakeBridgeUpstreamWebSocket("resp_astra_recovered")
+
+    async def fake_connect_ws(headers, access_token, account_id, base_url=None, **_kwargs):
+        del headers, access_token, base_url, _kwargs
+        connected_accounts.append(account_id)
+        return upstream
+
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_ws)
+
+    headers = {"session_id": session_id, "x-codex-turn-state": turn_state}
+    body_1 = {
+        "model": "gpt-5.1",
+        "instructions": "continue",
+        "input": [{"role": "user", "content": "post-compaction step 1"}],
+        "prompt_cache_key": session_id,
+        "stream": True,
+    }
+    events_1, _ = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body=body_1,
+        headers=headers,
+    )
+    assert events_1[-1]["type"] == "response.completed"
+    assert connected_accounts == [account_b.chatgpt_account_id]
+
+    body_2 = {
+        "model": "gpt-5.1",
+        "instructions": "continue",
+        "input": [
+            {"role": "user", "content": "post-compaction step 1"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "post-compaction step 2"},
+        ],
+        "prompt_cache_key": session_id,
+        "stream": True,
+    }
+    events_2, _ = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body=body_2,
+        headers=headers,
+    )
+    assert events_2[-1]["type"] == "response.completed"
+    # Second request reuses the Account B turn_state_header bridge without failing on the closed session_header alias.
+    assert connected_accounts == [account_b.chatgpt_account_id]
+    assert len(upstream.sent_text) == 2
+
+
+@pytest.mark.asyncio
+async def test_backend_responses_same_model_turn_state_recovers_over_closed_session_header_without_stale_anchor(
+    async_client, app_instance, monkeypatch
+):
+    """When a same-model closed session_header durable row lives on Account A
+    and a hard x-codex-turn-state sticky row lives on Account B (e.g. WS->HTTP
+    fallback after bare-session cap spillover), unanchored HTTP turns must
+    honor Account B without injecting Account A's response anchor."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_a_id = await _import_account(
+        async_client,
+        "acc_same_model_spill_a",
+        "same-model-spill-a@example.com",
+    )
+    account_b_id = await _import_account(
+        async_client,
+        "acc_same_model_spill_b",
+        "same-model-spill-b@example.com",
+    )
+    account_a = await _get_account(account_a_id)
+    account_b = await _get_account(account_b_id)
+    assert account_b.chatgpt_account_id is not None
+
+    session_id = "sid-same-model-ws-fallback"
+    turn_state = "turn_ws_fallback_owner_b"
+    scoped_session_header = hashlib.sha256(f"{session_id}\0{session_id}".encode()).hexdigest()
+
+    service = get_proxy_service_for_app(app_instance)
+    closed_row = await service._durable_bridge.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value=scoped_session_header,
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_process_epoch="old-process",
+        lease_ttl_seconds=120.0,
+        account_id=account_a.id,
+        model="gpt-5.1",
+        service_tier=None,
+        latest_turn_state="http_turn_old_a",
+        latest_response_id="resp_stale_acc_a",
+        allow_takeover=True,
+    )
+    await service._durable_bridge.register_session_header(
+        session_id=closed_row.session_id,
+        api_key_id=None,
+        session_header=scoped_session_header,
+    )
+    await service._durable_bridge.release_live_session(
+        session_id=closed_row.session_id,
+        instance_id="instance-a",
+        owner_epoch=closed_row.owner_epoch,
+        draining=False,
+    )
+
+    async with SessionLocal() as session:
+        await StickySessionsRepository(session).upsert(
+            turn_state,
+            account_b.id,
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+    connected_accounts: list[str] = []
+    upstream = _FakeBridgeUpstreamWebSocket("resp_same_model_b")
+
+    async def fake_connect_ws(headers, access_token, account_id, base_url=None, **_kwargs):
+        del headers, access_token, base_url, _kwargs
+        connected_accounts.append(account_id)
+        return upstream
+
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_ws)
+
+    headers = {"session_id": session_id, "x-codex-turn-state": turn_state}
+    events_1, _ = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "continue",
+            "input": [{"role": "user", "content": "ws fallback step 1"}],
+            "prompt_cache_key": session_id,
+            "stream": True,
+        },
+        headers=headers,
+    )
+    assert events_1[-1]["type"] == "response.completed"
+    assert connected_accounts == [account_b.chatgpt_account_id]
+    sent_1 = json.loads(upstream.sent_text[0])
+    assert sent_1.get("previous_response_id") is None
+
+    events_2, _ = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "continue",
+            "input": [
+                {"role": "user", "content": "ws fallback step 1"},
+                {"role": "assistant", "content": "OK"},
+                {"role": "user", "content": "ws fallback step 2"},
+            ],
+            "prompt_cache_key": session_id,
+            "stream": True,
+        },
+        headers=headers,
+    )
+    assert events_2[-1]["type"] == "response.completed"
+    assert connected_accounts == [account_b.chatgpt_account_id]
+    assert len(upstream.sent_text) == 2
+
+
+@pytest.mark.asyncio
+async def test_backend_responses_explicit_previous_response_conflict_still_fails_closed(
+    async_client, app_instance, monkeypatch
+):
+    """When the request explicitly carries a previous_response_id owned by
+    Account A alongside an x-codex-turn-state hard-bound to Account B, the
+    bridge must still fail closed with continuity_owner_conflict."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_a_id = await _import_account(
+        async_client,
+        "acc_explicit_conflict_a",
+        "explicit-conflict-a@example.com",
+    )
+    account_b_id = await _import_account(
+        async_client,
+        "acc_explicit_conflict_b",
+        "explicit-conflict-b@example.com",
+    )
+    account_a = await _get_account(account_a_id)
+    account_b = await _get_account(account_b_id)
+
+    session_id = "sid-explicit-anchor-conflict"
+    turn_state = "http_turn_explicit_conflict_b"
+    scoped_session_header = hashlib.sha256(f"{session_id}\0{session_id}".encode()).hexdigest()
+
+    service = get_proxy_service_for_app(app_instance)
+    closed_row = await service._durable_bridge.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value=scoped_session_header,
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_process_epoch="old-process",
+        lease_ttl_seconds=120.0,
+        account_id=account_a.id,
+        model="gpt-5.6-luna",
+        service_tier=None,
+        latest_turn_state="http_turn_luna_a",
+        latest_response_id="resp_owned_by_acc_a",
+        allow_takeover=True,
+    )
+    await service._durable_bridge.register_session_header(
+        session_id=closed_row.session_id,
+        api_key_id=None,
+        session_header=scoped_session_header,
+    )
+    await service._durable_bridge.register_previous_response_id(
+        session_id=closed_row.session_id,
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_epoch=closed_row.owner_epoch,
+        response_id="resp_owned_by_acc_a",
+        lease_ttl_seconds=120.0,
+    )
+    await service._durable_bridge.release_live_session(
+        session_id=closed_row.session_id,
+        instance_id="instance-a",
+        owner_epoch=closed_row.owner_epoch,
+        draining=False,
+    )
+
+    async with SessionLocal() as session:
+        await StickySessionsRepository(session).upsert(
+            turn_state,
+            account_b.id,
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.1",
+            "instructions": "continue",
+            "input": [{"role": "user", "content": "conflicting anchor"}],
+            "previous_response_id": "resp_owned_by_acc_a",
+            "prompt_cache_key": session_id,
+            "stream": True,
+        },
+        headers={"session_id": session_id, "x-codex-turn-state": turn_state},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "continuity_owner_conflict"
