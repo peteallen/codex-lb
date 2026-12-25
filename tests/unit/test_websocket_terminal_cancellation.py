@@ -731,6 +731,7 @@ async def test_oversized_http_fallback_setup_cancellation_releases_reservation(
             request_state=request_state,
             affinity_policy=proxy_service._AffinityPolicy(),
             http_fallback_payload=fallback_payload,
+            verified_full_resend=None,
         )
 
     async def cancel_admission(*_args: object, **_kwargs: object) -> None:

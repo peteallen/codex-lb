@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from app.core.errors import ResponseFailedEvent
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_dict
+from app.core.utils.shared_future import _await_task_deferring_cancellation, wait_on_shared_future
 
 type JsonPayload = Mapping[str, JsonValue] | ResponseFailedEvent
 
@@ -37,42 +38,80 @@ async def inject_sse_keepalives(
 
     A non-positive ``interval_seconds`` disables injection entirely.
     """
-    if interval_seconds <= 0:
-        async for chunk in source:
-            yield chunk
-        return
-
-    async def _next_chunk(it: AsyncIterator[str]) -> str:
-        return await it.__anext__()
-
     iterator = source.__aiter__()
-    pending: asyncio.Task[str] | None = None
     try:
-        while True:
-            if pending is None:
-                pending = asyncio.create_task(_next_chunk(iterator))
-            try:
-                chunk = await asyncio.wait_for(
-                    asyncio.shield(pending),
-                    timeout=interval_seconds,
-                )
-            except asyncio.TimeoutError:
-                if on_keepalive is not None:
-                    on_keepalive()
-                yield keepalive_frame
-                continue
-            except StopAsyncIteration:
+        if interval_seconds <= 0:
+            async for chunk in iterator:
+                yield chunk
+            return
+
+        async def _next_chunk(it: AsyncIterator[str]) -> str:
+            """Drive one source read in its independently owned task."""
+            return await it.__anext__()
+
+        pending: asyncio.Task[str] | None = None
+        try:
+            while True:
+                if pending is None:
+                    pending = asyncio.create_task(_next_chunk(iterator))
+                idle_timer = asyncio.timeout(interval_seconds)
+                try:
+                    # Not ``wait_for(shield(pending))``: Python 3.14's shield
+                    # leaks a done-callback onto ``pending`` at every keepalive
+                    # timeout, so a quiet upstream accumulates callbacks (and
+                    # O(n) remove scans) until the next chunk arrives.
+                    async with idle_timer:
+                        chunk = await wait_on_shared_future(pending)
+                except asyncio.TimeoutError:
+                    # A source timeout is terminal, not an idle heartbeat.
+                    # Rewaiting on that failed task would never suspend and
+                    # would flood the downstream while starving the event loop.
+                    if not idle_timer.expired():
+                        raise
+                    if pending.done():
+                        # Timer cancellation can win the waiter race even when
+                        # the source has already settled. Honor that outcome.
+                        try:
+                            chunk = pending.result()
+                        except StopAsyncIteration:
+                            pending = None
+                            break
+                    else:
+                        if on_keepalive is not None:
+                            on_keepalive()
+                        yield keepalive_frame
+                        continue
+                except StopAsyncIteration:
+                    pending = None
+                    break
                 pending = None
-                break
-            pending = None
-            yield chunk
+                yield chunk
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                try:
+                    # Not ``await pending``: a level-cancelled consumer scope
+                    # re-cancels this task on every loop iteration, and a
+                    # direct task await cascades each cancel into ``pending``
+                    # and any cancellation-deferring wait beneath it (the
+                    # startup-probe task), spinning the loop until that
+                    # cleanup completes. The canonical helper shields this
+                    # task and waits through a proxy future, so the chunk task
+                    # sees only the explicit cancel above; it still settles
+                    # before the outer finalizers close the iterator chain the
+                    # chunk task is driving, and its eventual exception is
+                    # retrieved here rather than logged as never retrieved.
+                    await _await_task_deferring_cancellation(pending)
+                except BaseException:
+                    pass
     finally:
-        if pending is not None and not pending.done():
-            pending.cancel()
-            try:
-                await pending
-            except BaseException:
-                pass
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            await aclose()
+        elif iterator is not source:
+            source_aclose = getattr(source, "aclose", None)
+            if source_aclose is not None:
+                await source_aclose()
 
 
 def format_sse_event(payload: JsonPayload) -> str:

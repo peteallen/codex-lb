@@ -203,11 +203,11 @@ When an HTTP bridge session receives an anonymous upstream `previous_response_no
 - **AND** the downstream error code is not `previous_response_not_found`
 
 ### Requirement: WebSocket full-resend previous-response misses retry without stale anchor
-When a direct WebSocket `response.create` request includes both `previous_response_id` and a self-contained full resend payload, the service MUST retain a safe replay body without `previous_response_id`. If upstream rejects the anchor with `previous_response_not_found` before `response.created`, the service MUST reconnect and replay the retained full payload as a fresh turn instead of forwarding the raw upstream invalid-request error. A payload that only carries incremental tool outputs for tool calls that are not also present in the same request is not self-contained and MUST NOT be replayed as a fresh turn without `previous_response_id`.
+When a direct WebSocket `response.create` request includes both `previous_response_id` and a self-contained full resend payload that matches a complete stored input prefix for that exact response in scope, the service MUST retain a safe replay body without `previous_response_id`. If upstream rejects the anchor with `previous_response_not_found` before `response.created`, the service MUST reconnect and replay the retained full payload as a fresh turn instead of forwarding the raw upstream invalid-request error. A payload that only carries incremental tool outputs for tool calls that are not also present in the same request is not self-contained and MUST NOT be replayed as a fresh turn without `previous_response_id`.
 
 #### Scenario: full-resend WebSocket follow-up loses just-completed anchor
 - **WHEN** a WebSocket `/v1/responses` or `/backend-api/codex/responses` follow-up has `previous_response_id`
-- **AND** the request payload also carries enough input to be treated as a full resend
+- **AND** the request payload also carries a complete matching prefix and all referenced tool calls
 - **AND** upstream emits `previous_response_not_found` before assigning a response id
 - **THEN** the service reconnects the upstream WebSocket
 - **AND** it replays the same request without `previous_response_id`
@@ -2146,7 +2146,7 @@ item.
 #### Scenario: Fresh replay of a trusted incremental frame drops the marker
 
 - **GIVEN** a trusted marker-only incremental websocket frame whose
-  self-contained multi-item input yields a transparent fresh full-resend replay
+  self-contained input proves the full stored prefix and permits fresh replay
 - **WHEN** upstream reports the referenced previous response as not found and
   the proxy replays the request without `previous_response_id`
 - **THEN** the replayed request omits the reserved client-metadata marker
@@ -2390,9 +2390,10 @@ The service MUST classify an upstream `invalid_request_error` with `param=input`
 ### Requirement: Non-message system and developer input items are preserved
 
 When normalizing Responses or compact request `input`, the service MUST only
-hoist items that are instruction messages — `system`/`developer`-role items
+hoist `system` instruction messages, meaning system-role items
 whose `type` is omitted or `"message"` — into the top-level `instructions`
-field. Any `system`/`developer`-role input item carrying any other `type`
+field. Developer messages MUST remain in input in their original order.
+Any `system`/`developer`-role input item carrying any other `type`
 value, including item types the service does not model, MUST be forwarded
 upstream unchanged and in its original input position. This preservation MUST
 hold both when the request is validated and when the request is serialized for
@@ -2415,7 +2416,7 @@ top-level `instructions` unchanged.
 - **WHEN** a Responses or compact request `input` contains a typed, non-message
   item such as `{"type": "future_directive", "role": "developer", ...}`
   alongside developer instruction messages and user messages
-- **THEN** the developer instruction messages are hoisted into `instructions`
+- **THEN** the developer instruction messages stay in `input`
 - **AND** the `future_directive` item remains in `input` unchanged, in its
   original position
 - **AND** the upstream-serialized payload retains the item unchanged
@@ -2728,21 +2729,13 @@ recent user turn: historical inline images MUST be replaced with textual
 omission notices, and oversized historical tool outputs MUST be replaced with
 textual omission notices that preserve the item in sequence.
 
-If a downstream Responses WebSocket request still exceeds the budget after
-historical slimming, the service MUST relay it over upstream HTTP before any
-upstream dispatch when either of these shapes applies:
-
-- it is a complete resend with no `previous_response_id`, no nonblank
-  `conversation`, and a non-empty input list; or
-- it carries a non-empty client-supplied `previous_response_id` and its
-  non-empty input list contains only current tool-output items.
-
-The service MUST preserve the eligible request input without another lossy
-rewrite. A proxy-injected `previous_response_id` MUST NOT make a request
-eligible. Every request that remains over budget and is not eligible for one of
-these upstream-HTTP paths MUST fail locally with status `400` — not `413` —
-carrying `error.code = "payload_too_large"`, `error.type =
-"invalid_request_error"`, and `error.param = "input"`.
+For a downstream Responses WebSocket request that still exceeds the budget,
+the service MUST send a complete unanchored resend with nonempty input and
+no conversation over upstream HTTP before any WebSocket dispatch. It MUST
+preserve that input. A client tool-output delta or an exact HTTP continuation
+MUST follow the full-history checks below. A proxy-injected anchor MUST NOT
+enable fallback. Other oversized requests MUST fail locally with status 400,
+code `payload_too_large`, type `invalid_request_error` and param `input`.
 
 #### Scenario: Historical inline artifacts are slimmed and the latest user turn is preserved
 - **WHEN** a Responses request exceeds the upstream websocket budget because historical inline images or historical oversized tool outputs dominate the serialized `input`
@@ -2791,52 +2784,11 @@ carrying `error.code = "payload_too_large"`, `error.type =
 #### Scenario: Ineligible anchored non-tool request remains fail-closed
 
 - **GIVEN** an oversized Responses WebSocket request carries a client-supplied
-  `previous_response_id` and a non-empty input list containing a non-tool item
+  `previous_response_id` that does not identify an HTTP-created response
+  and a non-empty input list containing a non-tool item
 - **WHEN** it remains over budget after historical slimming
 - **THEN** the service returns `payload_too_large`
 - **AND** it does not open an upstream WebSocket or relay over HTTP
-
-### Requirement: An oversized current tool-output turn falls back to upstream HTTP
-
-The service MUST relay an oversized downstream Responses WebSocket
-`response.create` over upstream HTTP if and only if all of the following hold:
-the turn carries a non-empty client-supplied `previous_response_id`, its `input`
-is a non-empty list whose every item is a current tool-output item, and the
-projected per-account wire frame still exceeds the budget. Every other
-oversized turn MUST keep the existing `payload_too_large` rejection with its
-oversized-request dump.
-
-A turn whose `previous_response_id` was injected by the proxy MUST NOT be
-eligible, because that body was rewritten against a durable anchor the client
-never supplied and is therefore not a delta the client could reproduce.
-
-The fallback decision MUST be made before any upstream dispatch, so no
-ambiguously dispatched request becomes replayable, and the terminal no-replay
-rules MUST be unchanged. The relayed turn MUST NOT be registered in the shared
-upstream WebSocket's pending set.
-
-#### Scenario: Oversized current tool output completes over HTTP
-
-- **GIVEN** a Responses WebSocket turn anchored by a client-supplied
-  `previous_response_id` whose input is only current tool outputs
-- **AND** its wire frame exceeds the upstream WebSocket budget
-- **WHEN** the client sends it
-- **THEN** the turn is relayed over upstream HTTP
-- **AND** no upstream WebSocket is opened for it
-- **AND** the client receives the ordinary `response.created`, incremental, and
-  terminal events on the same WebSocket
-
-#### Scenario: Other oversized turns are still rejected
-
-- **WHEN** an oversized turn has no client-supplied `previous_response_id`, has
-  any non-tool-output input item, or carries a proxy-injected anchor
-- **THEN** the service returns `payload_too_large`
-- **AND** it records the oversized-request dump as before
-
-#### Scenario: A rejected oversized turn still releases its reservation
-
-- **WHEN** an oversized turn is found ineligible and rejected
-- **THEN** its API-key usage reservation is released
 
 ### Requirement: A fallback turn keeps its websocket identity and settles exactly once
 
@@ -2961,8 +2913,9 @@ created by upstream WebSocket or upstream HTTP. It MUST use only a
 WebSocket-created response as a proxy-injected anchor on a later unanchored
 request. When a client-supplied `previous_response_id` exactly matches the
 latest HTTP-created response for the same continuity scope, the service MUST
-preserve that anchor and relay the continuation over upstream HTTP regardless
-of whether the continuation itself exceeds the WebSocket frame budget.
+require a proven full transcript even for a small continuation. The service
+MUST omit the anchor on upstream HTTP, preserve the resolved owner and all
+file constraints, and fail closed if it cannot establish any of them.
 
 Only an exact normalized upstream transport value of `http` may select this
 persisted-provenance path. Legacy rows whose upstream transport is `NULL`,
@@ -2976,16 +2929,23 @@ API-key-scoped owner cache before starting request-log persistence. It MUST
 wait for that tracked persistence attempt before forwarding the held terminal
 frame, while preserving the completed terminal if the observational log write
 itself fails. A successful persistence commit MUST let a fresh service instance
-route an exact continuation over HTTP.
+identify the transport and require the same proof after restart.
 
 #### Scenario: Matching HTTP continuation remains on HTTP
+
+- **GIVEN** a known HTTP response and an available owner in scope
+- **WHEN** the client provides the complete matching transcript and that response ID
+- **THEN** the same owner receives the complete input over HTTP without the ID
+- **AND** the proxy does not open a WebSocket for the continuation
+
+#### Scenario: Matching HTTP delta requires a complete resend
 
 - **GIVEN** the latest response for a WebSocket continuity scope completed over
   upstream HTTP
 - **WHEN** the client sends a small continuation with that exact
   `previous_response_id`
-- **THEN** the service preserves the client-supplied anchor
-- **AND** it relays the continuation over upstream HTTP
+- **THEN** the service requests a full resend for delta-only input
+- **AND** it never sends that anchor to upstream HTTP
 - **AND** it does not open or reuse an upstream WebSocket for that request
 
 #### Scenario: A different client anchor is not forced onto HTTP
@@ -3017,7 +2977,7 @@ route an exact continuation over HTTP.
 - **WHEN** the client sends a continuation within the WebSocket frame budget
 - **THEN** the service follows the ordinary upstream WebSocket path
 - **AND** it does not relay the request over upstream HTTP
-- **WHEN** the same continuation exceeds the WebSocket frame budget
+- **WHEN** the same non-tool continuation exceeds the WebSocket frame budget
 - **THEN** the service returns `payload_too_large`
 - **AND** it still does not relay the request over upstream HTTP
 
@@ -3717,7 +3677,6 @@ Recovery MUST preserve file and upstream-state ownership unless a complete accou
 - **WHEN** the downstream cancels while overload recovery is waiting
 - **THEN** waiting stops promptly and admission, stream leases, and the logical API-key reservation are released or settled exactly once
 
-
 ### Requirement: HTTP bridge isolation does not imply conversation continuity
 For an unanchored OpenAI-style HTTP Responses request, a session-header bridge isolation key alone MUST NOT cause the proxy to inject the durable last response ID when reconnecting. Durable anchor injection MUST require Codex-session continuity affinity or a verified stored input prefix, in addition to existing anchor eligibility guards. Explicit client previous-response IDs and turn-state continuity MUST retain their ownership constraints.
 
@@ -3892,3 +3851,47 @@ When `lookup_request_targets` resolves all turn-specific aliases to one owned `t
 - **THEN** it fails closed with `continuity_owner_conflict`
 - **WHEN** a request carries both a `previous_response_id` owned by Account A and an `x-codex-turn-state` hard-pinned to Account B
 - **THEN** it fails closed with `continuity_owner_conflict`
+
+### Requirement: Preserve context when switching Codex transports
+A WebSocket continuation MUST NOT send previous_response_id to upstream HTTP. A complete resend MUST be established by matching a known complete prefix before dropping a client anchor. An unknown, interrupted or partial anchor MUST NOT justify a fresh replay. Native clients MUST receive previous_response_not_found when a fresh transcript is needed. Denied injected anchors MUST be retired. An idle native connection losing completed upstream state MUST signal reconnect. Developer messages MUST stay in input on chained turns.
+
+#### Scenario: HTTP-created anchor
+- **WHEN** the client continues an HTTP-created response with only new input
+- **THEN** the proxy requests full history before dispatch and releases the reservation
+
+#### Scenario: Complete history
+- **WHEN** the supplied transcript proves the full context on the same owner
+- **THEN** HTTP can receive it intact without an anchor
+
+#### Scenario: Unknown context
+- **WHEN** two new messages reference an unknown response
+- **THEN** they cannot be replayed alone
+
+#### Scenario: Lost connection
+- **WHEN** a completed native socket loses its idle upstream
+- **THEN** the client receives reconnect code 1012
+
+#### Scenario: Controlled interruption
+- **WHEN** a generation is interrupted
+- **THEN** the request log shows cancellation and keeps partial usage
+
+### Requirement: Oversized tool outputs require full history before HTTP dispatch
+
+The proxy MUST NOT dispatch an oversized anchored tool-output delta to HTTP.
+If the original untrimmed request proves the full history and the exact owner
+is resolved, the proxy MAY send that original input without the anchor to the
+same owner. Otherwise it MUST release the reservation, retire a matching
+WebSocket anchor that could re-trim the resend, and signal continuity loss.
+It MUST NOT replay a dispatched or visible turn.
+
+#### Scenario: Oversized tool output refers to an earlier call
+
+- **WHEN** an oversized anchored tool output lacks its matching call
+- **THEN** native Codex receives `previous_response_not_found` before any dispatch
+- **AND** an ordinary public WebSocket client receives `stream_incomplete`
+- **AND** a complete unanchored retry can proceed without automatic re-trimming
+
+#### Scenario: File conflicts with the response owner
+
+- **WHEN** the complete transcript includes a file belonging to a different account
+- **THEN** the request fails without upstream dispatch and the reservation is released

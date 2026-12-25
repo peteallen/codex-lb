@@ -41,6 +41,7 @@ from app.core.openai.parsing import parse_sse_event_payload
 from app.core.types import JsonValue
 from app.core.usage.live_hub import publish_live_usage
 from app.core.usage.live_snapshots import EVENT_MARKER, parse_rate_limit_event_text
+from app.core.utils.bridge_event_queue import BridgeEventQueue
 from app.core.utils.request_id import reset_request_id, set_request_id
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.modules.proxy._service.api_key_usage import (
@@ -1484,11 +1485,22 @@ class _HTTPBridgeUpstreamEventsMixin:
                 if payload is not None:
                     payload = _rewrite_websocket_downstream_response_id(payload, matched_request_state)
                     event_block = format_sse_event(payload)
+                queue = matched_request_state.event_queue
+                if isinstance(queue, BridgeEventQueue):
+                    queue.response_id = (
+                        matched_request_state.replay_downstream_response_id or matched_request_state.response_id
+                    )
                 if _websocket_should_defer_reasoning_prelude(matched_request_state, event_type, payload):
-                    matched_request_state.deferred_reasoning_downstream_texts.append(event_block)
+                    pending = matched_request_state.deferred_reasoning_downstream_texts
+                    if isinstance(queue, BridgeEventQueue):
+                        # A full prelude falls through to ordered delivery under
+                        # the same cap. Never buffer for a detached consumer.
+                        deferred_reasoning_prelude_event = queue.defer(event_block, pending)
+                    elif queue is not None:
+                        pending.append(event_block)
+                        deferred_reasoning_prelude_event = True
                     matched_request_state.upstream_model_output_seen = True
-                    suppress_downstream_event = True
-                    deferred_reasoning_prelude_event = True
+                    suppress_downstream_event = deferred_reasoning_prelude_event
                 elif event_type in _MODEL_OUTPUT_EVENT_TYPES:
                     matched_request_state.upstream_model_output_seen = True
 

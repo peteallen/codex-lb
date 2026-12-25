@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from aiohttp import ClientSession, web
 from fastapi.responses import JSONResponse
 
 import app.modules.oauth.service as oauth_module
@@ -2693,3 +2694,33 @@ async def test_loser_browser_callback_honors_durable_success_not_error(monkeypat
     async with SessionLocal() as session:
         record = await OAuthFlowRepository(session, TokenEncryptor()).get_by_flow_id(start.flow_id)
     assert record is not None and record.status == "success"
+
+
+@pytest.mark.asyncio
+async def test_callback_access_log_omits_code_and_state(caplog, unused_tcp_port):
+    code_secret = "CALLBACK_CODE_SECRET"
+    state_secret = "CALLBACK_STATE_SECRET"
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        assert request.query["code"] == code_secret
+        assert request.query["state"] == state_secret
+        return web.Response(text="callback accepted")
+
+    caplog.set_level(logging.INFO, logger="aiohttp.access")
+    server = oauth_module.OAuthCallbackServer(handler, port=unused_tcp_port)
+    await server.start()
+    try:
+        async with ClientSession() as client:
+            async with client.get(
+                f"http://127.0.0.1:{unused_tcp_port}/auth/callback",
+                params={"code": code_secret, "state": state_secret},
+            ) as response:
+                status = response.status
+                body = await response.text()
+    finally:
+        await server.stop()
+
+    assert status == 200
+    assert body == "callback accepted"
+    assert code_secret not in caplog.text
+    assert state_secret not in caplog.text

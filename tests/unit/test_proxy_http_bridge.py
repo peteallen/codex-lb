@@ -25711,3 +25711,103 @@ async def test_durable_model_transition_with_previous_response_id_still_enforces
     assert captured_kwargs[0]["preferred_account_id"] == "acc-a"
     assert captured_kwargs[0]["preferred_account_has_continuity_provenance"] is True
     assert captured_kwargs[0]["allow_session_header_fallback"] is True
+
+
+@pytest.mark.asyncio
+async def test_stalled_bridge_consumer_cannot_block_peer_or_deliver_late_success(monkeypatch):
+    from app.core.utils import bridge_event_queue as live_queue
+
+    monkeypatch.setattr(live_queue, "_MAX_ITEMS", 2)
+    before = live_queue._buffered_bytes
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    finalize = AsyncMock()
+    monkeypatch.setattr(service, "_finalize_websocket_request_state", finalize)
+    monkeypatch.setattr(service, "_register_http_bridge_previous_response_id", AsyncMock(return_value=True))
+    states = []
+    for response_id in ("resp_slow", "resp_peer"):
+        state, _ = service._prepare_response_bridge_request_state(
+            proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "", "input": "hello"}),
+            api_key=None,
+            api_key_reservation=None,
+            include_type_field=True,
+            attach_event_queue=True,
+            transport="http",
+            client_metadata=None,
+        )
+        state.response_id = response_id
+        state.awaiting_response_created = False
+        states.append(state)
+    session = _make_bridge_session(key_value="stalled", pending_requests=deque(states), queued_request_count=2)
+
+    async def deliver(event):
+        await asyncio.wait_for(service._process_http_bridge_upstream_text(session, json.dumps(event)), 2)
+
+    for i in range(6):
+        await deliver({"type": "response.output_text.delta", "response_id": "resp_slow", "delta": str(i)})
+    for rid in ("resp_peer", "resp_slow"):
+        await deliver(
+            {
+                "type": "response.completed",
+                "response": {"id": rid, "object": "response", "status": "completed", "output": []},
+            }
+        )
+    slow, peer = (s.event_queue for s in states)
+    assert slow is not None and peer is not None
+
+    def read_event(queue: asyncio.Queue[str | None]) -> dict[str, Any]:
+        block = queue.get_nowait()
+        assert block is not None
+        return json.loads(block.split("data: ", 1)[1])
+
+    assert read_event(peer)["type"] == "response.completed"
+    assert peer.get_nowait() is None
+    assert [read_event(slow)["delta"] for _ in range(2)] == ["0", "1"]
+    failure = read_event(slow)
+    assert failure["response"]["id"] == "resp_slow"
+    assert failure["response"]["error"]["code"] == "stream_incomplete"
+    assert slow.get_nowait() is None and slow.empty()
+    assert finalize.await_count == 2
+    assert live_queue._buffered_bytes == before
+
+
+@pytest.mark.asyncio
+async def test_bridge_detach_releases_shared_budget_including_deferred_reasoning(monkeypatch):
+    from app.core.utils import bridge_event_queue as live_queue
+
+    before = live_queue._buffered_bytes
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    state, _ = service._prepare_response_bridge_request_state(
+        proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "", "input": "hello"}),
+        api_key=None,
+        api_key_reservation=None,
+        include_type_field=True,
+        attach_event_queue=True,
+        transport="http",
+        client_metadata=None,
+    )
+    state.response_id = "resp_stall"
+    session = _make_bridge_session(key_value="detach", pending_requests=deque([state]), queued_request_count=1)
+    queue = state.event_queue
+    assert isinstance(queue, live_queue.BridgeEventQueue)
+    await queue.put("a" * 250)
+    await service._process_http_bridge_upstream_text(
+        session,
+        json.dumps(
+            {
+                "type": "response.output_item.added",
+                "response_id": "resp_stall",
+                "item": {"type": "reasoning", "id": "rs1"},
+            }
+        ),
+    )
+    assert state.deferred_reasoning_downstream_texts
+    monkeypatch.setattr(live_queue, "_PROCESS_MAX_BYTES", live_queue._buffered_bytes)
+    peer = live_queue.BridgeEventQueue()
+    await peer.put("extra")
+    assert "stream_incomplete" in str(peer.get_nowait())
+    assert peer.get_nowait() is None
+    assert await service._detach_http_bridge_request(session, request_state=state)
+    assert not state.deferred_reasoning_downstream_texts
+    assert queue.empty() and live_queue._buffered_bytes == before
+    await queue.put("late")
+    assert queue.empty()

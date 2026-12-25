@@ -49,6 +49,7 @@ from app.core.openai.requests import (
     ResponsesRequest,
 )
 from app.core.types import JsonValue
+from app.core.utils.bridge_event_queue import BridgeEventQueue
 from app.core.utils.request_id import ensure_request_id, ensure_request_scope_id
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.core.utils.time import utcnow
@@ -3917,6 +3918,9 @@ class _HTTPBridgeStreamingMixin:
                         # share this lock. Revoking the mutable queue here
                         # prevents a later completion from claiming an
                         # orphaned downstream consumer.
+                        if isinstance(request_state.event_queue, BridgeEventQueue):
+                            request_state.event_queue.discard()
+                            request_state.deferred_reasoning_downstream_texts = []
                         request_state.event_queue = None
 
                 if completed_delivery_owns_queue and not completed_delivery_suppression_logged:

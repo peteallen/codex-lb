@@ -142,9 +142,12 @@ class TestExtractInstructionInput:
                 ]
             ),
         )
-        assert payload.instructions == "Return JSON.\nKeep it short."
-        assert payload.input == [{"role": "user", "content": "hello"}]
-        assert _extract_instruction_input(payload) is None
+        assert payload.instructions == "Return JSON."
+        assert payload.input == [
+            {"role": "developer", "content": "Keep it short."},
+            {"role": "user", "content": "hello"},
+        ]
+        assert _extract_instruction_input(payload) == "Keep it short."
 
     def test_ignores_string_input(self):
         payload = ResponsesRequest(model="gpt-5.4", instructions="", input="hello")
