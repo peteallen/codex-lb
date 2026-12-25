@@ -152,6 +152,8 @@ def _verified_cross_transport_fresh_replay(
         if len(matching_states) != 1:
             return None
         continuity_state = matching_states[0]
+    if not continuity_state.last_completed_input_covers_context:
+        return None
     if not _facade()._input_prefix_matches_stored_context(
         input_value,
         stored_count=continuity_state.last_completed_input_count,
@@ -390,7 +392,7 @@ class _StreamingRetryMixin:
         # into a cross-account attempt, so the caller's resolution is authoritative.
         preferred_account_id = resolved_previous_response_owner_account_id if previous_response_owner_resolved else None
         file_preferred_account_id: str | None = rewritten_file_account_id
-        require_preferred_account = False
+        require_preferred_account = preferred_account_id is not None
         last_retryable_stream_error: _RetryableStreamError | None = None
         pending_post_refresh_transient_penalties: list[tuple[Account, UpstreamError, str, int, int]] = []
         deferred_account_error_backoffs: dict[str, Account] = {}

@@ -126,9 +126,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
 from app.modules.proxy._service.http_bridge.owner_forwarding import _HTTPBridgeOwnerForwardingMixin
 from app.modules.proxy._service.http_bridge.protocol import _HTTPBridgeServiceProtocol
 from app.modules.proxy._service.http_bridge.proxy_failover import _HTTPBridgePreDispatchFailover
-from app.modules.proxy._service.http_bridge.quarantine import (
-    _http_bridge_session_key_quarantined,
-)
+from app.modules.proxy._service.http_bridge.quarantine import _http_bridge_session_key_quarantined
 from app.modules.proxy._service.http_bridge.request_submit import _HTTPBridgeRequestSubmitMixin
 from app.modules.proxy._service.http_bridge.service_stubs import (
     _await_cancelled_task,

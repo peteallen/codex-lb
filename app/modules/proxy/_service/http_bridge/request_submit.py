@@ -52,6 +52,7 @@ from app.core.openai.requests import (
 )
 from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonValue
+from app.core.utils.bridge_event_queue import BridgeEventQueue
 from app.core.utils.request_id import (
     ensure_request_id,
     ensure_request_scope_id,
@@ -140,6 +141,7 @@ from app.modules.proxy._service.support import (
     _REQUEST_TRANSPORT_WEBSOCKET,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _api_key_fair_share_threshold_pct_from_settings,
+    _clear_websocket_deferred_reasoning_downstream_texts,
     _clear_websocket_request_error_overrides,
     _copy_websocket_route_metadata_from_session,
     _event_type_from_payload,
@@ -453,7 +455,7 @@ class _HTTPBridgeRequestSubmitMixin:
             started_at=_service_time().monotonic(),
             requested_service_tier=forwarded_service_tier,
             awaiting_response_created=True,
-            event_queue=asyncio.Queue() if attach_event_queue else None,
+            event_queue=BridgeEventQueue() if attach_event_queue else None,
             transport=transport,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
             api_key=api_key,
@@ -1390,7 +1392,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 requested_service_tier=request_state.requested_service_tier,
                 actual_service_tier=request_state.actual_service_tier,
                 awaiting_response_created=True,
-                event_queue=asyncio.Queue(),
+                event_queue=BridgeEventQueue(),
                 transport=_REQUEST_TRANSPORT_HTTP,
                 request_text=warmup_text,
                 skip_request_log=True,
@@ -1767,6 +1769,9 @@ class _HTTPBridgeRequestSubmitMixin:
             # Queue revocation and pending ownership use the same lock. A
             # completed handler that wins first keeps its local queue reference;
             # a detach that wins first leaves no queue for that handler to claim.
+            if isinstance(request_state.event_queue, BridgeEventQueue):
+                request_state.event_queue.discard()
+                request_state.deferred_reasoning_downstream_texts = []
             request_state.event_queue = None
         await _release_websocket_response_create_gate(request_state, session.response_create_gate)
         if not detached:
@@ -2561,7 +2566,7 @@ class _HTTPBridgeRequestSubmitMixin:
         request_state.response_id = None
         request_state.response_event_count = 0
         request_state.upstream_model_output_seen = False
-        request_state.deferred_reasoning_downstream_texts = []
+        _clear_websocket_deferred_reasoning_downstream_texts(request_state)
         request_state.awaiting_response_created = True
         if retry_text != request_state.request_text:
             request_state.previous_response_id = None
@@ -2656,7 +2661,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_state.response_id = previous_response_id
                 request_state.response_event_count = previous_response_event_count
                 request_state.upstream_model_output_seen = previous_upstream_model_output_seen
-                request_state.deferred_reasoning_downstream_texts = []
+                _clear_websocket_deferred_reasoning_downstream_texts(request_state)
                 request_state.affinity_policy = previous_affinity_policy
                 session.affinity = previous_session_affinity
                 session.codex_session = previous_session_codex_session

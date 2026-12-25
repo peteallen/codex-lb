@@ -12,6 +12,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, NoReturn, Protocol
+from uuid import uuid4
 
 import anyio
 
@@ -30,6 +31,7 @@ from app.core.resilience.network_recovery import PROCESS_NETWORK_UNAVAILABLE_COD
 from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
+from app.core.utils.bridge_event_queue import BridgeEventQueue
 from app.db.models import Account
 from app.modules.api_keys.service import (
     ApiKeyData,
@@ -866,6 +868,12 @@ class _WebSocketRequestState:
     # explicit turn-state header guarantees continuity for stale recovery.
     hard_continuity_anchor: bool = False
     proxy_injected_previous_response_id: bool = False
+    # Whether this request's input restates the whole context its response
+    # builds on: no anchor, a proxy-injected anchor (the original full body is
+    # retained), or a client full resend proven against stored context. A
+    # client-anchored delta does not, so its completion must not later prove an
+    # anchorless replay.
+    input_covers_anchor_context: bool = False
     # The durable lookup carried an anchor, but its owner was already stale,
     # ownerless, or lease-expired when this request arrived.  Such a request
     # must not be presented to the client as a retryable upstream timeout.
@@ -1196,6 +1204,8 @@ def _http_bridge_session_supports_service_tier(
 
 @dataclass(slots=True)
 class _WebSocketContinuityState:
+    last_completed_input_covers_context: bool = False
+    last_completed_connection_id: str | None = None
     last_completed_input_count: int = 0
     last_completed_response_id: str | None = None
     last_completed_input_prefix_fingerprint: str | None = None
@@ -1217,6 +1227,8 @@ class _WebSocketContinuityAnchor:
 
 @dataclass(slots=True)
 class _WebSocketUpstreamControl:
+    connection_id: str = field(default_factory=lambda: uuid4().hex)
+    completed_response_delivered: bool = False
     reconnect_requested: bool = False
     retire_after_drain: bool = False
     suppress_downstream_event: bool = False
@@ -1230,6 +1242,7 @@ class _WebSocketUpstreamControl:
 
 @dataclass(slots=True)
 class _DownstreamWebSocketActivity:
+    active_http_fallbacks: int = 0
     last_activity_at: float = field(default_factory=time.monotonic)
     disconnected: bool = False
 
@@ -1304,12 +1317,14 @@ def _pop_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocket
     if request_state is None or not request_state.deferred_reasoning_downstream_texts:
         return []
     deferred_texts = request_state.deferred_reasoning_downstream_texts
-    request_state.deferred_reasoning_downstream_texts = []
+    _clear_websocket_deferred_reasoning_downstream_texts(request_state)
     return deferred_texts
 
 
 def _clear_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocketRequestState | None) -> None:
     if request_state is not None:
+        if isinstance(request_state.event_queue, BridgeEventQueue):
+            request_state.event_queue.release_deferred()
         request_state.deferred_reasoning_downstream_texts = []
 
 
@@ -1492,6 +1507,7 @@ class _PreparedWebSocketRequest:
     # Set only when the prepared turn is too large for the upstream websocket but
     # qualifies for the per-turn upstream-HTTP fallback.
     http_fallback_payload: ResponsesRequest | None = None
+    verified_full_resend: ResponsesRequest | None = None
 
 
 @dataclass(frozen=True, slots=True)
